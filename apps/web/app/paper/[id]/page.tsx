@@ -1,3 +1,4 @@
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { PaperReader } from "@/components/reader/PaperReader";
 
 export default async function PaperPage({
@@ -9,5 +10,9 @@ export default async function PaperPage({
 }) {
   const { id } = await params;
   const { focus } = await searchParams;
-  return <PaperReader id={id} focusRef={focus} />;
+  return (
+    <ErrorBoundary label="论文阅读器">
+      <PaperReader id={id} focusRef={focus} />
+    </ErrorBoundary>
+  );
 }

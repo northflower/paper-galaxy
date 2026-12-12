@@ -29,27 +29,41 @@ export function SelectionToolbar({ containerRef, glossary }: { containerRef: Ref
   };
 
   useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const syncSelection = () => {
+      const s = window.getSelection();
+      const text = s?.toString().trim() ?? "";
+      if (!s || !text || text.length < 2 || text.length > 1500 || !containerRef.current?.contains(s.anchorNode)) {
+        close();
+        return;
+      }
+      if (s.rangeCount === 0) return;
+      const rect = s.getRangeAt(0).getBoundingClientRect();
+      if (!rect.width && !rect.height) return;
+      abortRef.current?.abort();
+      setTranslation(null);
+      setSel({ text, x: rect.left + rect.width / 2, top: rect.top, bottom: rect.bottom });
+    };
     const onUp = (e: PointerEvent) => {
       if (toolbarRef.current?.contains(e.target as Node)) return;
-      // 等待浏览器更新选区
-      setTimeout(() => {
-        const s = window.getSelection();
-        const text = s?.toString().trim() ?? "";
-        if (!s || !text || text.length < 2 || text.length > 1500 || !containerRef.current?.contains(s.anchorNode)) {
-          close();
-          return;
-        }
-        const rect = s.getRangeAt(0).getBoundingClientRect();
-        abortRef.current?.abort();
-        setTranslation(null);
-        setSel({ text, x: rect.left + rect.width / 2, top: rect.top, bottom: rect.bottom });
-      }, 0);
+      clearTimeout(timer);
+      timer = setTimeout(syncSelection, 20);
     };
-    const onScroll = () => close();
+    // 兼容 iOS / Android 触屏长按选词与拖动选区手柄
+    const onSelChange = () => {
+      clearTimeout(timer);
+      timer = setTimeout(syncSelection, 220);
+    };
+    const onScroll = () => {
+      if (window.innerWidth >= 640) close();
+    };
     document.addEventListener("pointerup", onUp);
+    document.addEventListener("selectionchange", onSelChange);
     window.addEventListener("scroll", onScroll, { passive: true });
     return () => {
+      clearTimeout(timer);
       document.removeEventListener("pointerup", onUp);
+      document.removeEventListener("selectionchange", onSelChange);
       window.removeEventListener("scroll", onScroll);
     };
   }, [containerRef]);
@@ -73,15 +87,20 @@ export function SelectionToolbar({ containerRef, glossary }: { containerRef: Ref
     }
   };
 
-  // 选区靠近顶部时，工具条放到选区下方
-  const below = sel.top < 140;
+  // 移动端贴底停靠，避免与 iOS / Android 原生“复制/查询”浮窗重叠；桌面端就近浮动
+  const isMobile = typeof window !== "undefined" && window.innerWidth < 640;
+  const below = !isMobile && sel.top < 140;
   const width = Math.min(380, window.innerWidth - 24);
-  const left = Math.min(Math.max(sel.x, width / 2 + 12), window.innerWidth - width / 2 - 12);
+  const left = isMobile ? window.innerWidth / 2 : Math.min(Math.max(sel.x, width / 2 + 12), window.innerWidth - width / 2 - 12);
 
   return (
     <div
       ref={toolbarRef}
-      style={{ left, top: below ? sel.bottom + 10 : undefined, bottom: below ? undefined : window.innerHeight - sel.top + 10 }}
+      style={
+        isMobile
+          ? { left, bottom: "max(16px, env(safe-area-inset-bottom))" }
+          : { left, top: below ? sel.bottom + 10 : undefined, bottom: below ? undefined : window.innerHeight - sel.top + 10 }
+      }
       className="rise fixed z-50 flex -translate-x-1/2 flex-col items-center gap-2"
     >
       {translation && !below && <TranslationCard translation={translation} width={width} onClose={close} />}

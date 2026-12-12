@@ -23,20 +23,41 @@ function getExtractor(hfHost?: string) {
     if (hfHost) env.remoteHost = hfHost.endsWith("/") ? hfHost : `${hfHost}/`;
     // 模型由多个文件组成，按字节汇总成整体下载进度
     const files = new Map<string, { loaded: number; total: number }>();
-    return pipeline("feature-extraction", MODEL_ID, {
+    const progress_callback = (p: { status: string; file?: string; loaded?: number; total?: number }) => {
+      if (p.status !== "progress" || !p.file || !p.total) return;
+      files.set(p.file, { loaded: p.loaded ?? 0, total: p.total });
+      let loaded = 0;
+      let total = 0;
+      for (const f of files.values()) {
+        loaded += f.loaded;
+        total += f.total;
+      }
+      self.postMessage({ type: "progress", progress: (loaded / total) * 100 });
+    };
+
+    // 端侧推理优先探测 WebGPU 硬件加速，不可用或初始化失败时无缝回退 WASM
+    const gpu = (self.navigator as Navigator & { gpu?: { requestAdapter?: () => Promise<unknown> } })?.gpu;
+    const hasWebGpu = !!(gpu?.requestAdapter && (await gpu.requestAdapter().catch(() => null)));
+    if (hasWebGpu) {
+      try {
+        const ext = (await pipeline("feature-extraction", MODEL_ID, {
+          device: "webgpu",
+          dtype: "q8",
+          progress_callback,
+        })) as Extractor;
+        self.postMessage({ type: "backend", backend: "webgpu" });
+        return ext;
+      } catch {
+        // WebGPU 运行时不支持当前算子/量化格式时自动降级 WASM
+      }
+    }
+
+    const ext = (await pipeline("feature-extraction", MODEL_ID, {
       dtype: "q8",
-      progress_callback: (p: { status: string; file?: string; loaded?: number; total?: number }) => {
-        if (p.status !== "progress" || !p.file || !p.total) return;
-        files.set(p.file, { loaded: p.loaded ?? 0, total: p.total });
-        let loaded = 0;
-        let total = 0;
-        for (const f of files.values()) {
-          loaded += f.loaded;
-          total += f.total;
-        }
-        self.postMessage({ type: "progress", progress: (loaded / total) * 100 });
-      },
-    }) as Promise<Extractor>;
+      progress_callback,
+    })) as Extractor;
+    self.postMessage({ type: "backend", backend: "wasm" });
+    return ext;
   })();
   return extractorPromise;
 }

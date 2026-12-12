@@ -6,6 +6,7 @@ import { z } from "zod";
 import { errorResponse, getModel, readLlmConfig, MissingKeyError } from "@/lib/ai/provider";
 import { AGENT_SYSTEM } from "@/lib/ai/prompts";
 import { checkUserInput, clip } from "@/lib/ai/safety";
+import type { ScholarPaperNode } from "@/lib/types";
 
 export const runtime = "nodejs";
 export const maxDuration = 120;
@@ -85,12 +86,18 @@ export async function POST(req: Request) {
           temperature: 0.2,
         });
         let wroteText = false;
+        const toolNames = new Map<string, string>();
         for await (const part of result.fullStream) {
           // 不同步骤的文字各自成段，避免前一步的说明和报告标题粘在一起
           if (part.type === "text-start" && wroteText) send({ type: "text", delta: "\n\n" });
-          else if (part.type === "tool-call") send({ type: "call", id: part.toolCallId, name: part.toolName, input: part.input });
-          else if (part.type === "tool-result") send({ type: "result", id: part.toolCallId, summary: summarize(part.output) });
-          else if (part.type === "tool-error") send({ type: "result", id: part.toolCallId, error: String(part.error) });
+          else if (part.type === "tool-call") {
+            toolNames.set(part.toolCallId, part.toolName);
+            send({ type: "call", id: part.toolCallId, name: part.toolName, input: part.input });
+          } else if (part.type === "tool-result") {
+            send({ type: "result", id: part.toolCallId, summary: summarize(part.output) });
+            const extracted = extractPapers(toolNames.get(part.toolCallId) ?? "", part.output);
+            if (extracted.length > 0) send({ type: "papers", items: extracted });
+          } else if (part.type === "tool-error") send({ type: "result", id: part.toolCallId, error: String(part.error) });
           else if (part.type === "text-delta") {
             wroteText = true;
             send({ type: "text", delta: part.text });
@@ -135,4 +142,99 @@ function summarize(output: unknown): string {
     }
   }
   return clip(text.replace(/\s+/g, " "), 90);
+}
+
+const ARXIV_URL_RE = /arxiv\.org\/(?:abs|pdf)\/([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?\/[0-9]{7}(?:v\d+)?)/i;
+const ARXIV_PLAIN_RE = /^([0-9]{4}\.[0-9]{4,5}(?:v\d+)?|[a-z-]+(?:\.[A-Z]{2})?\/[0-9]{7}(?:v\d+)?)$/i;
+
+function pickArxivId(item: Record<string, unknown>): string | undefined {
+  const candidates = [
+    item.arxivId,
+    item.arxiv_id,
+    item.id,
+    (item.externalIds as Record<string, unknown> | undefined)?.ArXiv,
+    item.url,
+    item.pdfUrl,
+    item.pdf_url,
+    (item.openAccessPdf as Record<string, unknown> | undefined)?.url,
+  ];
+  for (const c of candidates) {
+    if (typeof c !== "string" || !c) continue;
+    const clean = c.replace(/^arXiv:/i, "").trim();
+    const urlMatch = clean.match(ARXIV_URL_RE);
+    if (urlMatch) return urlMatch[1];
+    if (ARXIV_PLAIN_RE.test(clean)) return clean;
+  }
+  return undefined;
+}
+
+/** 从 MCP 工具返回结果中提取结构化论文节点，驱动前端实时渲染“论文星图” */
+function extractPapers(toolName: string, output: unknown): ScholarPaperNode[] {
+  const text = typeof output === "string" ? output : JSON.stringify(output);
+  const relation: ScholarPaperNode["relation"] =
+    toolName === "get_references" ? "reference" : toolName === "get_citations" ? "citation" : "related";
+
+  const rawItems: Record<string, unknown>[] = [];
+  try {
+    const data = JSON.parse(text) as Record<string, unknown>;
+    if (data.error) return [];
+    const list =
+      (Array.isArray(data.papers) && data.papers) ||
+      (Array.isArray(data.references) && data.references) ||
+      (Array.isArray(data.citations) && data.citations) ||
+      (Array.isArray(data.items) && data.items) ||
+      null;
+    if (list) {
+      for (const entry of list) {
+        if (entry && typeof entry === "object") rawItems.push(entry as Record<string, unknown>);
+      }
+    }
+  } catch {
+    // JSON 被 7000 字符截断时，从前面完整的论文对象里抢救出标题、年份与链接
+    const blocks = text.match(/\{[^{}]*"title"\s*:\s*"[^"]+"[^{}]*\}/g) ?? [];
+    for (const b of blocks) {
+      try {
+        rawItems.push(JSON.parse(b) as Record<string, unknown>);
+      } catch {}
+    }
+  }
+
+  const out: ScholarPaperNode[] = [];
+  const seen = new Set<string>();
+  for (const item of rawItems) {
+    const title = typeof item.title === "string" ? item.title.trim() : "";
+    if (!title || title.length < 4) continue;
+    const key = title.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+
+    const arxivId = pickArxivId(item);
+    const yearRaw = item.year ?? (typeof item.published === "string" ? Number(item.published.slice(0, 4)) : undefined);
+    const year = typeof yearRaw === "number" && Number.isFinite(yearRaw) && yearRaw > 1950 ? yearRaw : undefined;
+    const citRaw = item.citationCount ?? item.citations;
+    const citations = typeof citRaw === "number" && Number.isFinite(citRaw) ? citRaw : undefined;
+    const url =
+      (typeof item.url === "string" && item.url) ||
+      (arxivId ? `https://arxiv.org/abs/${arxivId}` : undefined);
+    const authors = Array.isArray(item.authors)
+      ? item.authors
+          .slice(0, 3)
+          .map((a) => (typeof a === "string" ? a : typeof (a as { name?: string })?.name === "string" ? (a as { name: string }).name : ""))
+          .filter(Boolean)
+          .join(", ")
+      : undefined;
+
+    out.push({
+      id: (typeof item.paperId === "string" && item.paperId) || arxivId || key.slice(0, 24),
+      title,
+      year,
+      citations,
+      relation,
+      url,
+      arxivId,
+      authors: authors || undefined,
+    });
+    if (out.length >= 12) break;
+  }
+  return out;
 }

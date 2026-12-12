@@ -1,0 +1,18 @@
+{
+  "name": "论文星图 PaperGalaxy",
+  "short_name": "论文星图",
+  "description": "用母语读懂论文：双语对照翻译、论文脉络、可溯源问答、图表讲解与学者 Agent",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#07080c",
+  "theme_color": "#07080c",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

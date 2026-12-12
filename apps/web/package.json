@@ -9,6 +9,7 @@
     "lint": "eslint",
     "postinstall": "node scripts/copy-pdf-worker.mjs",
     "download-model": "node scripts/download-model.mjs",
+    "test": "node --import ./scripts/test-loader.mjs --test lib/__tests__/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

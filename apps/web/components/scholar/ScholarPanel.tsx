@@ -7,7 +7,8 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { db } from "@/lib/db";
 import { aiHeaders } from "@/stores/settings";
-import type { SavedRun } from "@/lib/types";
+import type { SavedRun, ScholarPaperNode } from "@/lib/types";
+import { CitationGalaxy } from "./CitationGalaxy";
 
 type Goal = "background" | "followup" | "related" | "custom";
 
@@ -104,6 +105,20 @@ ${run.report}`);
             ...r,
             steps: r.steps.map((s) => (s.id === e.id ? { ...s, summary: e.summary as string, error: e.error as string } : s)),
           };
+        case "papers": {
+          const incoming = (e.items as ScholarPaperNode[]) ?? [];
+          const existing = r.papers ?? [];
+          const seen = new Set(existing.map((p) => p.title.toLowerCase()));
+          const merged = [...existing];
+          for (const item of incoming) {
+            const key = item.title.toLowerCase();
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(item);
+            }
+          }
+          return { ...r, papers: merged.slice(0, 16) };
+        }
         case "text":
           return { ...r, report: r.report + (e.delta as string) };
         case "fatal":
@@ -176,6 +191,8 @@ ${run.report}`);
                 )}
               </ol>
             )}
+
+            {run.papers && run.papers.length > 0 && <CitationGalaxy centerTitle={title} papers={run.papers} />}
 
             {run.report && (
               <div className={clsx("prose-answer text-[13.5px] leading-[1.75] text-fg/90", run.status === "running" && "caret")}>

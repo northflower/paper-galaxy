@@ -119,6 +119,18 @@ export interface SavedMessage {
   status?: "working" | "streaming" | "done" | "error";
 }
 
+/** 学者 Agent 从 MCP 工具结果中提取的关联论文节点，用于渲染论文星图 */
+export interface ScholarPaperNode {
+  id: string;
+  title: string;
+  year?: number;
+  citations?: number;
+  relation: "reference" | "citation" | "related";
+  url?: string;
+  arxivId?: string;
+  authors?: string;
+}
+
 export interface SavedRun {
   id: string;
   goal: string;
@@ -127,6 +139,8 @@ export interface SavedRun {
   report: string;
   status: "running" | "done" | "error";
   error?: string;
+  /** 本次调研发现的关联论文节点（旧记录无此字段，向后兼容） */
+  papers?: ScholarPaperNode[];
 }
 
 /** 问答请求里携带的检索上下文 */

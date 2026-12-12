@@ -7,6 +7,12 @@ export interface SearchHit {
   score: number;
   /** 命中该片段的检索通道 */
   sources: ("keyword" | "vector")[];
+  /** BM25 关键词通道排名（从 1 开始） */
+  keywordRank?: number;
+  /** 端侧向量通道排名（从 1 开始） */
+  vectorRank?: number;
+  /** 端侧向量余弦相似度（0–1） */
+  vectorSim?: number;
 }
 
 export interface SearchResult {
@@ -56,33 +62,40 @@ export async function hybridSearch(params: {
   const keywordQuery = [question, ...keywords].join(" ");
   const keywordRank = index.search(keywordQuery, { combineWith: "OR" }).slice(0, 20).map((r) => String(r.id));
 
-  let vectorRank: string[] = [];
+  let vectorRank: { id: string; sim: number }[] = [];
   const withVec = chunks.filter((c) => c.embedding && isSearchable(c));
   if (withVec.length) {
     try {
       const [q] = await embed([question], "query");
       vectorRank = withVec
-        .map((c) => ({ id: c.id, s: cosine(q, c.embedding!) }))
-        .sort((a, b) => b.s - a.s)
-        .slice(0, 20)
-        .map((x) => x.id);
+        .map((c) => ({ id: c.id, sim: cosine(q, c.embedding!) }))
+        .sort((a, b) => b.sim - a.sim)
+        .slice(0, 20);
     } catch {
       // 向量通道失败时降级为纯关键词检索
     }
   }
 
   const fused = new Map<string, SearchHit>();
-  const add = (ids: string[], source: "keyword" | "vector") =>
-    ids.forEach((id, rank) => {
-      const chunk = byId.get(id);
-      if (!chunk) return;
-      const hit = fused.get(id) ?? { chunk, score: 0, sources: [] };
-      hit.score += 1 / (RRF_K + rank + 1);
-      hit.sources.push(source);
-      fused.set(id, hit);
-    });
-  add(keywordRank, "keyword");
-  add(vectorRank, "vector");
+  keywordRank.forEach((id, rank) => {
+    const chunk = byId.get(id);
+    if (!chunk) return;
+    const hit = fused.get(id) ?? { chunk, score: 0, sources: [] };
+    hit.score += 1 / (RRF_K + rank + 1);
+    hit.sources.push("keyword");
+    hit.keywordRank = rank + 1;
+    fused.set(id, hit);
+  });
+  vectorRank.forEach(({ id, sim }, rank) => {
+    const chunk = byId.get(id);
+    if (!chunk) return;
+    const hit = fused.get(id) ?? { chunk, score: 0, sources: [] };
+    hit.score += 1 / (RRF_K + rank + 1);
+    hit.sources.push("vector");
+    hit.vectorRank = rank + 1;
+    hit.vectorSim = sim;
+    fused.set(id, hit);
+  });
 
   const hits = [...fused.values()].sort((a, b) => b.score - a.score).slice(0, topK);
   const strength = !hits.length ? "low" : hits[0].sources.length === 2 ? "high" : "medium";

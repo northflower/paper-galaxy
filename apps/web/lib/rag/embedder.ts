@@ -1,11 +1,14 @@
 /** 主线程侧的 embedding 客户端：单例 Worker + 请求编号匹配 */
 
 type Pending = { resolve: (v: number[][]) => void; reject: (e: Error) => void };
+export type EmbedBackend = "webgpu" | "wasm" | null;
 
 let worker: Worker | null = null;
 let seq = 0;
+let currentBackend: EmbedBackend = null;
 const pending = new Map<number, Pending>();
 const progressListeners = new Set<(p: number) => void>();
+const backendListeners = new Set<(b: EmbedBackend) => void>();
 
 function getWorker() {
   if (worker) return worker;
@@ -16,6 +19,11 @@ function getWorker() {
       progressListeners.forEach((fn) => fn(msg.progress));
       return;
     }
+    if (msg.type === "backend") {
+      currentBackend = msg.backend as EmbedBackend;
+      backendListeners.forEach((fn) => fn(currentBackend));
+      return;
+    }
     const p = pending.get(msg.id);
     if (!p) return;
     pending.delete(msg.id);
@@ -23,6 +31,16 @@ function getWorker() {
     else p.reject(new Error(msg.message));
   };
   return worker;
+}
+
+export function getEmbedBackend(): EmbedBackend {
+  return currentBackend;
+}
+
+export function onEmbedBackend(fn: (b: EmbedBackend) => void) {
+  backendListeners.add(fn);
+  if (currentBackend) fn(currentBackend);
+  return () => backendListeners.delete(fn);
 }
 
 export function embed(texts: string[], kind: "query" | "passage"): Promise<number[][]> {

@@ -1,12 +1,13 @@
 "use client";
 
-import { Check, Loader2, RotateCcw, SendHorizontal, Sparkles, X } from "lucide-react";
+import { Check, ChevronDown, Loader2, Mic, MicOff, RotateCcw, SendHorizontal, Sparkles, Volume2, VolumeX, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import clsx from "clsx";
 import type MiniSearch from "minisearch";
 import { chunkLabel, db } from "@/lib/db";
+import { useSpeech } from "@/lib/hooks/useSpeech";
 import { hybridSearch, type SearchResult } from "@/lib/rag/search";
 import { postJson, postStream, readTextStream } from "@/lib/stream";
 import type { Chunk, GlossaryTerm, QueryPlan, SavedMessage } from "@/lib/types";
@@ -43,6 +44,8 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
   const [messages, setMessages] = useState<Message[]>(() => saved ?? []);
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
+  const [openTraceId, setOpenTraceId] = useState<string | null>(null);
+  const speech = useSpeech(setInput);
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const chunksRef = useRef(chunks);
@@ -298,11 +301,78 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
                   </ReactMarkdown>
                 </div>
               )}
-              {m.status === "done" && (m.retrieval?.strength ?? m.strength) && (
-                <div className="flex items-center gap-2 text-[11px]">
-                  <span className={clsx("rounded px-1.5 py-0.5", STRENGTH[(m.retrieval?.strength ?? m.strength)!].cls)}>
-                    {STRENGTH[(m.retrieval?.strength ?? m.strength)!].label}
-                  </span>
+              {m.status === "done" && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    {(m.retrieval?.strength ?? m.strength) && (
+                      <button
+                        type="button"
+                        onClick={() => m.retrieval && setOpenTraceId((cur) => (cur === m.id ? null : m.id))}
+                        className={clsx(
+                          "inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition",
+                          STRENGTH[(m.retrieval?.strength ?? m.strength)!].cls,
+                          m.retrieval && "cursor-pointer hover:brightness-110",
+                        )}
+                        title={m.retrieval ? "展开查看 BM25 + 端侧向量 RRF 检索细节" : undefined}
+                      >
+                        {STRENGTH[(m.retrieval?.strength ?? m.strength)!].label}
+                        {m.retrieval && (
+                          <ChevronDown className={clsx("h-3 w-3 transition-transform", openTraceId === m.id && "rotate-180")} />
+                        )}
+                      </button>
+                    )}
+                    {speech.canSpeak && m.content && (
+                      <button
+                        type="button"
+                        onClick={() => speech.toggleSpeak(m.id, m.content)}
+                        className={clsx(
+                          "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-faint transition hover:bg-white/[0.06] hover:text-fg",
+                          speech.speakingId === m.id && "bg-accent/15 text-accent",
+                        )}
+                      >
+                        {speech.speakingId === m.id ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+                        {speech.speakingId === m.id ? "停止" : "朗读"}
+                      </button>
+                    )}
+                  </div>
+
+                  {m.retrieval && openTraceId === m.id && (
+                    <div className="rounded-xl border border-line bg-white/[0.02] p-2.5 text-[11px]">
+                      <div className="mb-1.5 flex items-center justify-between text-faint">
+                        <span>RRF 混合检索透视 · {m.retrieval.usedVector ? "BM25 + 端侧向量" : "BM25 关键词"}</span>
+                        <span className="font-mono">Top {m.retrieval.hits.length}</span>
+                      </div>
+                      {m.retrieval.keywords.length > 0 && (
+                        <div className="mb-2 truncate text-[10px] text-faint">
+                          改写/术语词：{m.retrieval.keywords.slice(0, 6).join(" · ")}
+                        </div>
+                      )}
+                      <ul className="space-y-1.5">
+                        {m.retrieval.hits.map((h) => (
+                          <li key={h.chunk.id} className="rounded-lg bg-white/[0.025] p-2">
+                            <div className="mb-1 flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => focus([h.chunk.ref])}
+                                className="rounded bg-accent/15 px-1.5 py-0.5 font-mono text-[10px] text-accent hover:bg-accent/30"
+                              >
+                                P{h.chunk.page} · {h.chunk.ref}
+                              </button>
+                              {h.keywordRank && <span className="rounded bg-white/[0.06] px-1.5 py-0.5 text-[10px] text-muted">BM25 #{h.keywordRank}</span>}
+                              {h.vectorRank && (
+                                <span className="rounded bg-emerald-400/10 px-1.5 py-0.5 text-[10px] text-emerald-300">
+                                  向量 #{h.vectorRank}
+                                  {typeof h.vectorSim === "number" ? ` (${(h.vectorSim * 100).toFixed(0)}%)` : ""}
+                                </span>
+                              )}
+                              <span className="ml-auto font-mono text-[10px] text-faint">RRF {h.score.toFixed(4)}</span>
+                            </div>
+                            <p className="line-clamp-2 text-[11px] leading-relaxed text-muted">{h.chunk.text}</p>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -315,7 +385,7 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
           e.preventDefault();
           void send(input);
         }}
-        className="relative border-t border-line p-3"
+        className="pb-safe relative border-t border-line p-3"
       >
         {messages.length > 0 && !busy && (
           <button
@@ -337,9 +407,23 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
               }
             }}
             rows={1}
-            placeholder="输入问题…"
+            placeholder={speech.listening ? "正在聆听，请说话…" : "输入问题…"}
             className="max-h-32 flex-1 resize-none bg-transparent px-1 py-1 text-sm outline-none placeholder:text-faint"
           />
+          {speech.canListen && !busy && (
+            <button
+              type="button"
+              aria-label={speech.listening ? "停止语音输入" : "语音提问"}
+              title={speech.listening ? "停止语音输入" : "语音提问（Web Speech API）"}
+              onClick={speech.toggleListen}
+              className={clsx(
+                "rounded-lg p-2 transition",
+                speech.listening ? "animate-pulse bg-red-500/20 text-red-300" : "text-muted hover:bg-white/[0.06] hover:text-fg",
+              )}
+            >
+              {speech.listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+            </button>
+          )}
           {busy ? (
             <button
               type="button"

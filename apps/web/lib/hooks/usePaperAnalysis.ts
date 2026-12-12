@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { db } from "../db";
-import { embed, onModelProgress } from "../rag/embedder";
+import { embed, getEmbedBackend, onEmbedBackend, onModelProgress, type EmbedBackend } from "../rag/embedder";
 import { postJson } from "../stream";
 import type { Chunk, GlossaryTerm, JobStatus, Paper, TrajectoryNode } from "../types";
 
@@ -20,8 +20,19 @@ const EMBED_BATCH = 16;
 export function usePaperAnalysis(paper: Paper | undefined, chunks: Chunk[] | undefined) {
   const [glossary, setGlossary] = useState<JobState>({ status: "idle" });
   const [trajectory, setTrajectory] = useState<JobState>({ status: "idle" });
-  const [embedding, setEmbedding] = useState<JobState & { progress: number }>({ status: "idle", progress: 0 });
+  const [embedding, setEmbedding] = useState<JobState & { progress: number; backend: EmbedBackend }>({
+    status: "idle",
+    progress: 0,
+    backend: getEmbedBackend(),
+  });
   const started = useRef<string | null>(null);
+
+  useEffect(() => {
+    const off = onEmbedBackend((backend) => setEmbedding((s) => ({ ...s, backend })));
+    return () => {
+      off();
+    };
+  }, []);
 
   const body = chunks?.filter((c) => c.kind === "paragraph") ?? [];
 
@@ -65,10 +76,10 @@ export function usePaperAnalysis(paper: Paper | undefined, chunks: Chunk[] | und
     if (!paper || !chunks) return;
     const todo = chunks.filter((c) => !c.embedding && (c.kind === "paragraph" || c.kind === "heading"));
     if (!todo.length) {
-      setEmbedding({ status: "done", progress: 100 });
+      setEmbedding((s) => ({ ...s, status: "done", progress: 100 }));
       return;
     }
-    setEmbedding({ status: "running", progress: 0 });
+    setEmbedding((s) => ({ ...s, status: "running", progress: 0 }));
     await db.papers.update(paper.id, { embedStatus: "running" });
     const off = onModelProgress((p) =>
       setEmbedding((s) => ({ ...s, progress: Math.max(s.progress, Math.min(p, 99) * 0.3) })),
@@ -79,13 +90,13 @@ export function usePaperAnalysis(paper: Paper | undefined, chunks: Chunk[] | und
         const vectors = await embed(batch.map((c) => c.text.slice(0, 1200)), "passage");
         await db.chunks.bulkUpdate(batch.map((c, j) => ({ key: c.id, changes: { embedding: vectors[j] } })));
         // 前 30% 进度留给模型下载
-        setEmbedding({ status: "running", progress: 30 + ((i + batch.length) / todo.length) * 70 });
+        setEmbedding((s) => ({ ...s, status: "running", progress: 30 + ((i + batch.length) / todo.length) * 70 }));
       }
       await db.papers.update(paper.id, { embedStatus: "done" });
-      setEmbedding({ status: "done", progress: 100 });
+      setEmbedding((s) => ({ ...s, status: "done", progress: 100 }));
     } catch (err) {
       await db.papers.update(paper.id, { embedStatus: "error" });
-      setEmbedding({ status: "error", progress: 0, error: (err as Error).message });
+      setEmbedding((s) => ({ ...s, status: "error", progress: 0, error: (err as Error).message }));
     } finally {
       off();
     }

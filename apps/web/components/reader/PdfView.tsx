@@ -24,6 +24,8 @@ interface Props {
   translator: Translator;
   /** 页面宽度相对阅读区的比例；大于 1 时阅读区横向滚动 */
   zoom: number;
+  /** 移动端双指捏合缩放回调 */
+  onZoomChange?: (next: number, clientX?: number, clientY?: number) => void;
 }
 
 /** 段落在某一页上的一块矩形；boxIndex 用于把译文按面积分配到跨栏、跨页的各块 */
@@ -46,11 +48,50 @@ const PAPER = {
  * 译文页沿用原页面的画面，把正文段落的位置替换为译文，图表、公式、表格保持原样，
  * 与原文页逐段对应；悬停或点击任一侧，另一侧同步高亮。
  */
-export function PdfView({ paperId, file, chunks, mode, activeSet, night, translator, zoom }: Props) {
+export function PdfView({ paperId, file, chunks, mode, activeSet, night, translator, zoom, onZoomChange }: Props) {
   const [handle, setHandle] = useState<PdfHandle | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [hovered, setHovered] = useState<string | null>(null);
   const focus = useReader((s) => s.focus);
+  const pagesRef = useRef<HTMLDivElement>(null);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
+
+  // 移动端双指捏合缩放（Pinch-to-Zoom）
+  useEffect(() => {
+    const el = pagesRef.current;
+    if (!el || !onZoomChange) return;
+    let startDist = 0;
+    let startZoom = 1;
+    const dist = (t: TouchList) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length === 2) {
+        startDist = dist(e.touches);
+        startZoom = zoomRef.current;
+      }
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (e.touches.length !== 2 || !startDist) return;
+      e.preventDefault();
+      const ratio = dist(e.touches) / startDist;
+      const cx = (e.touches[0].clientX + e.touches[1].clientX) / 2;
+      const cy = (e.touches[0].clientY + e.touches[1].clientY) / 2;
+      onZoomChange(startZoom * ratio, cx, cy);
+    };
+    const onTouchEnd = () => {
+      startDist = 0;
+    };
+    el.addEventListener("touchstart", onTouchStart, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: false });
+    el.addEventListener("touchend", onTouchEnd, { passive: true });
+    el.addEventListener("touchcancel", onTouchEnd, { passive: true });
+    return () => {
+      el.removeEventListener("touchstart", onTouchStart);
+      el.removeEventListener("touchmove", onTouchMove);
+      el.removeEventListener("touchend", onTouchEnd);
+      el.removeEventListener("touchcancel", onTouchEnd);
+    };
+  }, [onZoomChange]);
 
   useEffect(() => {
     let alive = true;
@@ -106,6 +147,7 @@ export function PdfView({ paperId, file, chunks, mode, activeSet, night, transla
   return (
     <div
       id="pdf-pages"
+      ref={pagesRef}
       className="mx-auto space-y-6"
       // 单页模式下 100% 时页面不宜过宽，限制在约 1100px 以内，再按缩放比例放大
       style={{ width: `${zoom * 100}%`, maxWidth: mode === "bilingual" ? undefined : zoom * 1100 }}
@@ -411,7 +453,7 @@ function RegionSelector({
   return (
     <div
       ref={layerRef}
-      className="absolute inset-0 z-20 cursor-crosshair bg-[rgba(99,115,255,0.04)]"
+      className="absolute inset-0 z-20 cursor-crosshair touch-none select-none bg-[rgba(99,115,255,0.04)]"
       onPointerDown={(e) => {
         e.currentTarget.setPointerCapture(e.pointerId);
         const p = point(e);
