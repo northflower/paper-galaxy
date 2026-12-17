@@ -24,6 +24,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import clsx from "clsx";
 import { ChatPanel } from "@/components/chat/ChatPanel";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
+import { MobileQrButton } from "@/components/MobileQrButton";
 import { SettingsButton } from "@/components/SettingsDialog";
 
 const ScholarPanel = dynamic(() => import("@/components/scholar/ScholarPanel").then((m) => m.ScholarPanel), {
@@ -397,6 +398,7 @@ export function PaperReader({ id, focusRef }: { id: string; focusRef?: string })
               {night ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
           )}
+          <MobileQrButton compact />
           <SettingsButton className="hidden sm:block" />
           <button
             aria-label="更多操作"

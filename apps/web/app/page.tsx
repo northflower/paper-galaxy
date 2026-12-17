@@ -10,6 +10,7 @@ import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { SearchBox, SearchResults, useLibrarySearch } from "@/components/home/LibrarySearch";
 import { ModelStatus } from "@/components/home/ModelStatus";
 import { Brand } from "@/components/Logo";
+import { MobileQrButton } from "@/components/MobileQrButton";
 import { SettingsButton } from "@/components/SettingsDialog";
 import { UploadDropzone } from "@/components/UploadDropzone";
 import { db, deletePaper } from "@/lib/db";
@@ -38,7 +39,10 @@ export default function HomePage() {
       <section className="relative z-10 flex min-h-[100dvh] flex-col">
         <nav className="mx-auto flex w-full max-w-6xl items-center justify-between px-5 py-5 sm:px-8">
           <Brand />
-          <SettingsButton />
+          <div className="flex items-center gap-2">
+            <MobileQrButton />
+            <SettingsButton />
+          </div>
         </nav>
 
         <header className="rise px-5 pt-4 text-center sm:pt-14">
