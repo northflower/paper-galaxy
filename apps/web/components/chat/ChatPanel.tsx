@@ -396,10 +396,21 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
             <RotateCcw className="h-3 w-3" /> 新对话
           </button>
         )}
+        {speech.error && (
+          <div className="mb-2 flex items-start justify-between gap-2 rounded-lg border border-amber-400/25 bg-amber-400/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-200">
+            <span>{speech.error}</span>
+            <button type="button" aria-label="关闭提示" onClick={speech.clearError} className="shrink-0 p-0.5 text-amber-200/70 hover:text-amber-100">
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
         <div className="flex items-end gap-2 rounded-xl border border-line bg-white/[0.02] p-2 transition focus-within:border-line-strong focus-within:bg-white/[0.04]">
           <textarea
             value={input}
-            onChange={(e) => setInput(e.target.value)}
+            onChange={(e) => {
+              setInput(e.target.value);
+              if (speech.error) speech.clearError();
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
                 e.preventDefault();
@@ -415,7 +426,7 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
               type="button"
               aria-label={speech.listening ? "停止语音输入" : "语音提问"}
               title={speech.listening ? "停止语音输入" : "语音提问（Web Speech API）"}
-              onClick={speech.toggleListen}
+              onClick={() => speech.toggleListen(input)}
               className={clsx(
                 "rounded-lg p-2 transition",
                 speech.listening ? "animate-pulse bg-red-500/20 text-red-300" : "text-muted hover:bg-white/[0.06] hover:text-fg",
