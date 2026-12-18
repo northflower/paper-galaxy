@@ -3,7 +3,7 @@
 /**
  * 端侧实时语音识别客户端：
  * - 单例 Whisper Web Worker
- * - 直接接收 16 kHz 单声道 Float32Array 实时滑窗转写（一边说话一边出字）
+ * - 抗混叠降采样至 16 kHz + 自动增益归一化（解决笔记本麦克风音量偏低导致识别残缺）
  */
 
 type Pending = { resolve: (text: string) => void; reject: (err: Error) => void };
@@ -58,7 +58,7 @@ export function preloadWhisper() {
   getWorker().postMessage({ type: "preload" });
 }
 
-/** 将任意采样率的单声道 Float32Array 线性重采样为 16 kHz */
+/** 盒式滤波平均降采样至 16 kHz（消除高频混叠失真） */
 export function downsampleTo16k(input: Float32Array, fromRate: number): Float32Array {
   const targetRate = 16000;
   if (fromRate === targetRate) return new Float32Array(input);
@@ -66,21 +66,41 @@ export function downsampleTo16k(input: Float32Array, fromRate: number): Float32A
   const outLen = Math.max(1, Math.floor(input.length / ratio));
   const out = new Float32Array(outLen);
   for (let i = 0; i < outLen; i++) {
-    const idx = i * ratio;
-    const i0 = Math.floor(idx);
-    const i1 = Math.min(i0 + 1, input.length - 1);
-    const frac = idx - i0;
-    out[i] = input[i0] * (1 - frac) + input[i1] * frac;
+    const start = Math.floor(i * ratio);
+    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
+    if (end <= start) {
+      out[i] = input[Math.min(start, input.length - 1)];
+      continue;
+    }
+    let sum = 0;
+    for (let j = start; j < end; j++) sum += input[j];
+    out[i] = sum / (end - start);
+  }
+  return out;
+}
+
+/** 自动峰值归一化（将偏轻的笔记本麦克风增益到 Whisper 最佳响度区间） */
+export function normalizePcm(pcm: Float32Array): Float32Array {
+  let peak = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    const a = Math.abs(pcm[i]);
+    if (a > peak) peak = a;
+  }
+  const out = new Float32Array(pcm.length);
+  if (peak < 0.002) return out;
+  const gain = Math.min(25, 0.85 / peak);
+  for (let i = 0; i < pcm.length; i++) {
+    out[i] = Math.max(-1, Math.min(1, pcm[i] * gain));
   }
   return out;
 }
 
 /** 发送 16 kHz PCM 音频到 Whisper Worker 执行转写 */
 export function transcribePcm16k(pcm: Float32Array): Promise<string> {
-  const copy = new Float32Array(pcm);
+  const normalized = normalizePcm(pcm);
   const id = ++seq;
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    getWorker().postMessage({ type: "transcribe", id, audio: copy }, [copy.buffer]);
+    getWorker().postMessage({ type: "transcribe", id, audio: normalized }, [normalized.buffer]);
   });
 }

@@ -10,7 +10,7 @@ const WHISPER_MODEL_ID = "Xenova/whisper-tiny";
 
 type Transcriber = (
   audio: Float32Array,
-  opts?: { language?: string; task?: string; chunk_length_s?: number; stride_length_s?: number },
+  opts?: { language?: string; task?: string; return_timestamps?: boolean },
 ) => Promise<{ text?: string }>;
 
 let transcriberPromise: Promise<Transcriber> | null = null;
@@ -51,7 +51,6 @@ function getTranscriber() {
       self.postMessage({ type: "ready" });
       return pipe;
     } catch {
-      // 同源代理不可用时回退 HuggingFace 直连
       env.allowRemoteModels = true;
       env.remoteHost = "https://huggingface.co/";
       const pipe = (await pipeline("automatic-speech-recognition", WHISPER_MODEL_ID, {
@@ -91,11 +90,10 @@ self.onmessage = async (
 
   try {
     const transcriber = await getTranscriber();
+    // 30 秒以内短句直接整段推理（不加 chunk_length_s/stride_length_s，避免截断）
     const out = await transcriber(data.audio, {
       language: "chinese",
       task: "transcribe",
-      chunk_length_s: 30,
-      stride_length_s: 5,
     });
     const text = (out?.text ?? "")
       .replace(/\[[^\]]*\]/g, "")

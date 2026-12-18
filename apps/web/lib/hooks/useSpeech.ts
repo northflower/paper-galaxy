@@ -9,9 +9,9 @@ import {
   transcribePcm16k,
 } from "@/lib/speech/transcribe";
 
-const MAX_RECORD_MS = 30_000;
-const LIVE_INTERVAL_MS = 1200;
-const MAX_WINDOW_SAMPLES = 16000 * 25;
+const MAX_RECORD_MS = 28_000;
+const LIVE_INTERVAL_MS = 1400;
+const MAX_WINDOW_SAMPLES = 16000 * 28;
 
 function describeMicError(err: unknown): string {
   const name = (err as { name?: string })?.name;
@@ -48,19 +48,19 @@ function concatPcm(chunks: Float32Array[], maxSamples: number): Float32Array {
   return out;
 }
 
-function hasSpeechEnergy(pcm: Float32Array): boolean {
+function measurePeak(pcm: Float32Array): number {
   let peak = 0;
-  for (let i = 0; i < pcm.length; i += 8) {
+  for (let i = 0; i < pcm.length; i += 4) {
     const a = Math.abs(pcm[i]);
     if (a > peak) peak = a;
   }
-  return peak >= 0.004;
+  return peak;
 }
 
 /**
  * 实时端侧语音多模态 Hook（全浏览器/国内外通用，不依赖 Google 语音服务）：
- * - STT（实时语音转文字）：AudioContext 采集 16 kHz PCM + 端侧 Whisper 每 1.2s 滑窗实时出字，停止后补全尾句
- * - TTS（语音播报）：Web Speech Synthesis 朗读 AI 回答（自动清理 Markdown 与引用标记）
+ * - STT（实时语音转文字）：强引用 Web Audio 管线防 GC 中断 + 抗混叠 16 kHz 重采样 + 自动增益归一化 + 端侧 Whisper 实时出字
+ * - TTS（语音播报）：Web Speech Synthesis 朗读 AI 回答
  */
 export function useSpeech(onTranscript: (text: string) => void) {
   const [canListen, setCanListen] = useState(false);
@@ -71,9 +71,13 @@ export function useSpeech(onTranscript: (text: string) => void) {
   const [error, setError] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
 
+  // 所有 Web Audio 节点必须强引用保存在 ref 中，防止 Chromium GC 在录音 1 秒后回收节点导致中断
   const streamRef = useRef<MediaStream | null>(null);
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const gainRef = useRef<GainNode | null>(null);
+
   const pcmChunksRef = useRef<Float32Array[]>([]);
   const totalSamplesRef = useRef(0);
   const lastSentSamplesRef = useRef(0);
@@ -118,6 +122,22 @@ export function useSpeech(onTranscript: (text: string) => void) {
       }
       processorRef.current = null;
     }
+    if (sourceRef.current) {
+      try {
+        sourceRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      sourceRef.current = null;
+    }
+    if (gainRef.current) {
+      try {
+        gainRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      gainRef.current = null;
+    }
     if (audioCtxRef.current) {
       void audioCtxRef.current.close().catch(() => undefined);
       audioCtxRef.current = null;
@@ -145,10 +165,9 @@ export function useSpeech(onTranscript: (text: string) => void) {
 
   const runLivePass = useCallback(async (sid: number) => {
     if (inFlightRef.current || !isWhisperReady()) return;
-    // 至少新增 0.4 秒音频才触发一次实时更新
-    if (totalSamplesRef.current - lastSentSamplesRef.current < 6400) return;
+    if (totalSamplesRef.current - lastSentSamplesRef.current < 8000) return;
     const pcm = concatPcm(pcmChunksRef.current, MAX_WINDOW_SAMPLES);
-    if (pcm.length < 6400 || !hasSpeechEnergy(pcm)) return;
+    if (pcm.length < 8000 || measurePeak(pcm) < 0.002) return;
 
     inFlightRef.current = true;
     lastSentSamplesRef.current = totalSamplesRef.current;
@@ -158,7 +177,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
       const prefix = prefixRef.current;
       cbRef.current(prefix ? `${prefix} ${spoken}` : spoken);
     } catch {
-      // 实时中间帧失败不打断录音，最终停止时会做完整识别并报错
+      // 中间帧错误不中断录音
     } finally {
       inFlightRef.current = false;
     }
@@ -177,7 +196,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
         showError("录音时间过短，请点击麦克风后说话");
         return;
       }
-      if (!hasSpeechEnergy(pcm)) {
+      if (measurePeak(pcm) < 0.002) {
         showError("未检测到有效声音，请确认麦克风未静音并靠近说话");
         return;
       }
@@ -219,7 +238,6 @@ export function useSpeech(onTranscript: (text: string) => void) {
 
       const sid = ++sessionIdRef.current;
       try {
-        // 同步预热端侧 Whisper 模型（通过同源代理下载并缓存）
         preloadWhisper();
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -245,6 +263,10 @@ export function useSpeech(onTranscript: (text: string) => void) {
         const silentGain = ctx.createGain();
         silentGain.gain.value = 0;
 
+        sourceRef.current = source;
+        processorRef.current = processor;
+        gainRef.current = silentGain;
+
         processor.onaudioprocess = (ev) => {
           const raw = ev.inputBuffer.getChannelData(0);
           const pcm16 = downsampleTo16k(raw, ctx.sampleRate);
@@ -255,10 +277,8 @@ export function useSpeech(onTranscript: (text: string) => void) {
         source.connect(processor);
         processor.connect(silentGain);
         silentGain.connect(ctx.destination);
-        processorRef.current = processor;
 
         setListening(true);
-        // 每 1.2 秒实时滑窗识别，一边说话一边往输入框出字
         liveTimerRef.current = setInterval(() => {
           void runLivePass(sid);
         }, LIVE_INTERVAL_MS);
