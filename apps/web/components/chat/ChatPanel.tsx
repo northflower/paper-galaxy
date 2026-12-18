@@ -440,12 +440,23 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
           {speech.canListen && !busy && (
             <button
               type="button"
-              disabled={speech.transcribing}
-              aria-label={speech.listening ? "停止录音并识别" : "端侧语音提问"}
-              title={speech.listening ? "点击停止录音并本地转写" : "端侧 Whisper 语音提问（离线可用）"}
+              aria-label={
+                speech.transcribing
+                  ? "取消当前识别"
+                  : speech.listening
+                    ? "停止录音并识别"
+                    : "端侧语音提问"
+              }
+              title={
+                speech.transcribing
+                  ? "正在识别中（点击可取消）"
+                  : speech.listening
+                    ? "点击停止录音并本地转写"
+                    : "端侧 Whisper 语音提问（离线可用）"
+              }
               onClick={() => void speech.toggleListen(input)}
               className={clsx(
-                "rounded-lg p-2 transition disabled:opacity-50",
+                "rounded-lg p-2 transition",
                 speech.listening ? "animate-pulse bg-red-500/20 text-red-300" : "text-muted hover:bg-white/[0.06] hover:text-fg",
               )}
             >

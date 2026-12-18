@@ -6,13 +6,36 @@
  * - 抗混叠降采样至 16 kHz + 自动增益归一化（解决笔记本麦克风音量偏低导致识别残缺）
  */
 
-type Pending = { resolve: (text: string) => void; reject: (err: Error) => void };
+type Pending = {
+  resolve: (text: string) => void;
+  reject: (err: Error) => void;
+  timer: ReturnType<typeof setTimeout>;
+};
 
 let worker: Worker | null = null;
 let seq = 0;
 let ready = false;
 const pending = new Map<number, Pending>();
 const progressListeners = new Set<(p: number | null) => void>();
+
+function resetWorker(reason: string) {
+  if (worker) {
+    try {
+      worker.terminate();
+    } catch {
+      // ignore
+    }
+    worker = null;
+  }
+  ready = false;
+  progressListeners.forEach((fn) => fn(null));
+  const err = new Error(reason);
+  for (const [, p] of pending) {
+    clearTimeout(p.timer);
+    p.reject(err);
+  }
+  pending.clear();
+}
 
 function getWorker() {
   if (worker) return worker;
@@ -34,9 +57,17 @@ function getWorker() {
     }
     const p = pending.get(msg.id);
     if (!p) return;
+    clearTimeout(p.timer);
     pending.delete(msg.id);
     if (msg.type === "result") p.resolve(msg.text);
+    else if (msg.type === "cancelled") p.resolve("");
     else p.reject(new Error(msg.message || "语音识别失败"));
+  };
+  worker.onerror = (ev) => {
+    resetWorker(ev.message || "语音识别引擎异常中断，请重试");
+  };
+  worker.onmessageerror = () => {
+    resetWorker("语音识别数据传输异常，请重试");
   };
   return worker;
 }
@@ -79,28 +110,71 @@ export function downsampleTo16k(input: Float32Array, fromRate: number): Float32A
   return out;
 }
 
-/** 自动峰值归一化（将偏轻的笔记本麦克风增益到 Whisper 最佳响度区间） */
+/** 裁剪首尾静音并做 RMS 自动增益归一化（抗鼠标点击瞬态尖峰，提升轻声识别完整度） */
 export function normalizePcm(pcm: Float32Array): Float32Array {
+  if (pcm.length === 0) return new Float32Array(0);
+
+  // 1. 按 20ms 帧（320 采样点）找到有效人声起止边界，前后各保留 250ms 缓冲
+  const frameSize = 320;
+  const padSamples = 4000;
+  let firstActive = -1;
+  let lastActive = -1;
+  for (let start = 0; start < pcm.length; start += frameSize) {
+    const end = Math.min(pcm.length, start + frameSize);
+    let sq = 0;
+    for (let i = start; i < end; i++) sq += pcm[i] * pcm[i];
+    const frameRms = Math.sqrt(sq / (end - start));
+    if (frameRms >= 0.0025) {
+      if (firstActive === -1) firstActive = start;
+      lastActive = end;
+    }
+  }
+
+  const sliceStart = firstActive === -1 ? 0 : Math.max(0, firstActive - padSamples);
+  const sliceEnd = lastActive === -1 ? pcm.length : Math.min(pcm.length, lastActive + padSamples);
+  const trimmed = pcm.subarray(sliceStart, sliceEnd);
+
+  // 2. 基于有效帧的 RMS 均值计算增益（不受单次鼠标点击尖峰干扰），并用软限幅防削波
+  let sumSq = 0;
   let peak = 0;
-  for (let i = 0; i < pcm.length; i++) {
-    const a = Math.abs(pcm[i]);
+  for (let i = 0; i < trimmed.length; i++) {
+    const v = trimmed[i];
+    sumSq += v * v;
+    const a = Math.abs(v);
     if (a > peak) peak = a;
   }
-  const out = new Float32Array(pcm.length);
+  const out = new Float32Array(trimmed.length);
   if (peak < 0.002) return out;
-  const gain = Math.min(25, 0.85 / peak);
-  for (let i = 0; i < pcm.length; i++) {
-    out[i] = Math.max(-1, Math.min(1, pcm[i] * gain));
+
+  const rms = Math.sqrt(sumSq / trimmed.length);
+  const gain = rms > 1e-4 ? Math.min(20, 0.12 / rms) : Math.min(20, 0.85 / peak);
+  for (let i = 0; i < trimmed.length; i++) {
+    out[i] = Math.tanh(trimmed[i] * gain);
   }
   return out;
 }
 
-/** 发送 16 kHz PCM 音频到 Whisper Worker 执行转写 */
-export function transcribePcm16k(pcm: Float32Array): Promise<string> {
+/** 发送 16 kHz PCM 音频到 Whisper Worker 执行转写（带超时保护，永不无限转圈） */
+export function transcribePcm16k(
+  pcm: Float32Array,
+  priority: "live" | "final" = "final",
+): Promise<string> {
   const normalized = normalizePcm(pcm);
   const id = ++seq;
+  const timeoutMs = ready ? 45_000 : 120_000;
   return new Promise((resolve, reject) => {
-    pending.set(id, { resolve, reject });
-    getWorker().postMessage({ type: "transcribe", id, audio: normalized }, [normalized.buffer]);
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      if (priority === "final") {
+        resetWorker("语音识别超时，已重置识别引擎，请重试");
+      } else {
+        reject(new Error("实时语音帧超时"));
+      }
+    }, timeoutMs);
+    pending.set(id, { resolve, reject, timer });
+    getWorker().postMessage(
+      { type: "transcribe", id, audio: normalized, priority },
+      [normalized.buffer],
+    );
   });
 }

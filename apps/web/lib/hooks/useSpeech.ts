@@ -82,6 +82,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
   const totalSamplesRef = useRef(0);
   const lastSentSamplesRef = useRef(0);
   const inFlightRef = useRef(false);
+  const liveAllowedRef = useRef(false);
   const sessionIdRef = useRef(0);
   const prefixRef = useRef("");
   const liveTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -164,7 +165,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
   }, [stopAudioCapture]);
 
   const runLivePass = useCallback(async (sid: number) => {
-    if (inFlightRef.current || !isWhisperReady()) return;
+    if (!liveAllowedRef.current || inFlightRef.current || !isWhisperReady()) return;
     if (totalSamplesRef.current - lastSentSamplesRef.current < 8000) return;
     const pcm = concatPcm(pcmChunksRef.current, MAX_WINDOW_SAMPLES);
     if (pcm.length < 8000 || measurePeak(pcm) < 0.002) return;
@@ -172,8 +173,8 @@ export function useSpeech(onTranscript: (text: string) => void) {
     inFlightRef.current = true;
     lastSentSamplesRef.current = totalSamplesRef.current;
     try {
-      const spoken = await transcribePcm16k(pcm);
-      if (sid !== sessionIdRef.current || !spoken) return;
+      const spoken = await transcribePcm16k(pcm, "live");
+      if (!liveAllowedRef.current || sid !== sessionIdRef.current || !spoken) return;
       const prefix = prefixRef.current;
       cbRef.current(prefix ? `${prefix} ${spoken}` : spoken);
     } catch {
@@ -185,6 +186,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
 
   const finishRecording = useCallback(
     async (sid: number) => {
+      liveAllowedRef.current = false;
       stopAudioCapture();
       setListening(false);
       const pcm = concatPcm(pcmChunksRef.current, MAX_WINDOW_SAMPLES);
@@ -203,7 +205,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
 
       setTranscribing(true);
       try {
-        const spoken = await transcribePcm16k(pcm);
+        const spoken = await transcribePcm16k(pcm, "final");
         if (sid !== sessionIdRef.current) return;
         if (!spoken) {
           showError("未能识别出文字，请靠近麦克风清晰说出问题后重试");
@@ -223,7 +225,11 @@ export function useSpeech(onTranscript: (text: string) => void) {
   const toggleListen = useCallback(
     async (currentInput = "") => {
       clearError();
-      if (transcribing) return;
+      if (transcribing) {
+        sessionIdRef.current += 1;
+        setTranscribing(false);
+        return;
+      }
 
       if (listening) {
         const sid = sessionIdRef.current;
@@ -279,6 +285,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
         silentGain.connect(ctx.destination);
 
         setListening(true);
+        liveAllowedRef.current = true;
         liveTimerRef.current = setInterval(() => {
           void runLivePass(sid);
         }, LIVE_INTERVAL_MS);

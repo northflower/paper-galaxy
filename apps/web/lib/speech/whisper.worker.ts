@@ -68,10 +68,64 @@ function getTranscriber() {
   return transcriberPromise;
 }
 
+type TranscribeJob = {
+  id: number;
+  audio: Float32Array;
+  priority: "live" | "final";
+};
+
+let running = false;
+let queuedJob: TranscribeJob | null = null;
+
+async function drainQueue() {
+  if (running) return;
+  running = true;
+  try {
+    while (queuedJob) {
+      const job = queuedJob;
+      queuedJob = null;
+
+      let transcriber: Transcriber;
+      try {
+        transcriber = await getTranscriber();
+      } catch (err) {
+        transcriberPromise = null;
+        self.postMessage({
+          type: "error",
+          id: job.id,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+
+      try {
+        // 30 秒以内短句直接整段推理（串行执行，避免 ONNX Runtime WASM 并发冲突/卡死）
+        const out = await transcriber(job.audio, {
+          language: "chinese",
+          task: "transcribe",
+        });
+        const text = (out?.text ?? "")
+          .replace(/\[[^\]]*\]/g, "")
+          .replace(/\((?:音乐|掌声|笑声|空白|music|applause|blank_audio)\)/gi, "")
+          .trim();
+        self.postMessage({ type: "result", id: job.id, text });
+      } catch (err) {
+        self.postMessage({
+          type: "error",
+          id: job.id,
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+  } finally {
+    running = false;
+  }
+}
+
 self.onmessage = async (
   e: MessageEvent<
     | { type: "preload" }
-    | { type: "transcribe"; id: number; audio: Float32Array }
+    | { type: "transcribe"; id: number; audio: Float32Array; priority?: "live" | "final" }
   >,
 ) => {
   const data = e.data;
@@ -88,26 +142,22 @@ self.onmessage = async (
     return;
   }
 
-  try {
-    const transcriber = await getTranscriber();
-    // 30 秒以内短句直接整段推理（不加 chunk_length_s/stride_length_s，避免截断）
-    const out = await transcriber(data.audio, {
-      language: "chinese",
-      task: "transcribe",
-    });
-    const text = (out?.text ?? "")
-      .replace(/\[[^\]]*\]/g, "")
-      .replace(/\((?:音乐|掌声|笑声|空白|music|applause|blank_audio)\)/gi, "")
-      .trim();
-    self.postMessage({ type: "result", id: data.id, text });
-  } catch (err) {
-    transcriberPromise = null;
-    self.postMessage({
-      type: "error",
-      id: data.id,
-      message: err instanceof Error ? err.message : String(err),
-    });
+  const nextJob: TranscribeJob = {
+    id: data.id,
+    audio: data.audio,
+    priority: data.priority ?? "final",
+  };
+
+  // 若队列中已有尚未开始的旧任务：新任务优先覆盖旧的 live 任务，避免堆积拖慢最终识别
+  if (queuedJob) {
+    if (queuedJob.priority === "final" && nextJob.priority === "live") {
+      self.postMessage({ type: "cancelled", id: nextJob.id });
+      return;
+    }
+    self.postMessage({ type: "cancelled", id: queuedJob.id });
   }
+  queuedJob = nextJob;
+  void drainQueue();
 };
 
 export {};
