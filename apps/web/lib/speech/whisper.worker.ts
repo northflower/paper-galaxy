@@ -1,8 +1,8 @@
 /// <reference lib="webworker" />
 /**
- * 端侧语音识别 Worker：在浏览器中运行量化版 Whisper（Xenova/whisper-tiny），
- * 录音与转写全程在用户本机完成，不依赖 Google/外网在线语音接口，
- * 在 Edge / Chrome / Safari / Firefox 及国内外网络环境下均可稳定使用。
+ * 端侧实时语音识别 Worker：运行量化版 Whisper（Xenova/whisper-tiny）。
+ * 优先通过同源安全代理 /api/hf-model/ 加载权重（国内外网络零阻断、零 CORS 报错），
+ * 首次加载后由浏览器 Cache API 持久化缓存，后续实时流式转写秒级出字。
  */
 
 const WHISPER_TRANSFORMERS_URL = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.0";
@@ -15,25 +15,10 @@ type Transcriber = (
 
 let transcriberPromise: Promise<Transcriber> | null = null;
 
-async function loadPipelineWithHost(
-  pipeline: (...args: unknown[]) => Promise<unknown>,
-  env: { allowLocalModels: boolean; localModelPath: string; remoteHost: string },
-  host: string,
-  progress_callback: (p: { status: string; file?: string; loaded?: number; total?: number }) => void,
-) {
-  env.remoteHost = host.endsWith("/") ? host : `${host}/`;
-  return (await pipeline("automatic-speech-recognition", WHISPER_MODEL_ID, {
-    dtype: "q8",
-    progress_callback,
-  })) as Transcriber;
-}
-
-function getTranscriber(hfHost?: string) {
+function getTranscriber() {
   transcriberPromise ??= (async () => {
     const url = WHISPER_TRANSFORMERS_URL;
     const { pipeline, env } = await import(/* webpackIgnore: true */ url);
-    env.allowLocalModels = true;
-    env.localModelPath = `${self.location.origin}/models/`;
 
     const files = new Map<string, { loaded: number; total: number }>();
     const progress_callback = (p: { status: string; file?: string; loaded?: number; total?: number }) => {
@@ -48,48 +33,64 @@ function getTranscriber(hfHost?: string) {
       self.postMessage({ type: "progress", progress: Math.min(99, (loaded / total) * 100) });
     };
 
-    // 优先使用配置的镜像源；中文环境默认优先国内可达的 hf-mirror，失败自动回退官方源
-    const isZh = typeof self.navigator?.language === "string" && self.navigator.language.toLowerCase().startsWith("zh");
-    const hosts = hfHost
-      ? [hfHost, "https://hf-mirror.com/", "https://huggingface.co/"]
-      : isZh
-        ? ["https://hf-mirror.com/", "https://huggingface.co/"]
-        : ["https://huggingface.co/", "https://hf-mirror.com/"];
-    const uniqueHosts = [...new Set(hosts)];
+    // 优先走同源代理 /api/hf-model/（国内外均直达、无 CORS/308 跳转问题）
+    env.allowLocalModels = true;
+    env.localModelPath = `${self.location.origin}/api/hf-model/`;
+    env.allowRemoteModels = false;
 
-    let lastErr: unknown = null;
-    for (const host of uniqueHosts) {
-      try {
-        const pipe = await loadPipelineWithHost(pipeline, env, host, progress_callback);
-        self.postMessage({ type: "ready" });
-        return pipe;
-      } catch (err) {
-        lastErr = err;
-      }
+    try {
+      const pipe = (await pipeline("automatic-speech-recognition", WHISPER_MODEL_ID, {
+        device: "wasm",
+        dtype: {
+          encoder_model: "q8",
+          decoder_model_merged: "q8",
+        },
+        local_files_only: true,
+        progress_callback,
+      })) as Transcriber;
+      self.postMessage({ type: "ready" });
+      return pipe;
+    } catch {
+      // 同源代理不可用时回退 HuggingFace 直连
+      env.allowRemoteModels = true;
+      env.remoteHost = "https://huggingface.co/";
+      const pipe = (await pipeline("automatic-speech-recognition", WHISPER_MODEL_ID, {
+        device: "wasm",
+        dtype: {
+          encoder_model: "q8",
+          decoder_model_merged: "q8",
+        },
+        progress_callback,
+      })) as Transcriber;
+      self.postMessage({ type: "ready" });
+      return pipe;
     }
-    throw lastErr ?? new Error("端侧语音模型加载失败");
   })();
   return transcriberPromise;
 }
 
 self.onmessage = async (
   e: MessageEvent<
-    | { type: "preload"; hfHost?: string }
-    | { type: "transcribe"; id: number; audio: Float32Array; hfHost?: string }
+    | { type: "preload" }
+    | { type: "transcribe"; id: number; audio: Float32Array }
   >,
 ) => {
   const data = e.data;
   if (data.type === "preload") {
     try {
-      await getTranscriber(data.hfHost);
-    } catch {
+      await getTranscriber();
+    } catch (err) {
       transcriberPromise = null;
+      self.postMessage({
+        type: "load-error",
+        message: err instanceof Error ? err.message : String(err),
+      });
     }
     return;
   }
 
   try {
-    const transcriber = await getTranscriber(data.hfHost);
+    const transcriber = await getTranscriber();
     const out = await transcriber(data.audio, {
       language: "chinese",
       task: "transcribe",

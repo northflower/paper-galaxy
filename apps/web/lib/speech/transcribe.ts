@@ -1,9 +1,9 @@
 "use client";
 
 /**
- * 主线程端侧语音转写客户端：
+ * 端侧实时语音识别客户端：
  * - 单例 Whisper Web Worker
- * - 将任意浏览器录制格式（webm/mp4/ogg）通过 Web Audio API 重采样为 16 kHz 单声道 Float32Array
+ * - 直接接收 16 kHz 单声道 Float32Array 实时滑窗转写（一边说话一边出字）
  */
 
 type Pending = { resolve: (text: string) => void; reject: (err: Error) => void };
@@ -28,6 +28,10 @@ function getWorker() {
       progressListeners.forEach((fn) => fn(null));
       return;
     }
+    if (msg.type === "load-error") {
+      progressListeners.forEach((fn) => fn(null));
+      return;
+    }
     const p = pending.get(msg.id);
     if (!p) return;
     pending.delete(msg.id);
@@ -37,6 +41,10 @@ function getWorker() {
   return worker;
 }
 
+export function isWhisperReady() {
+  return ready;
+}
+
 export function onWhisperProgress(fn: (p: number | null) => void) {
   progressListeners.add(fn);
   return () => {
@@ -44,51 +52,35 @@ export function onWhisperProgress(fn: (p: number | null) => void) {
   };
 }
 
-/** 录音开始时在后台预热模型，缩短停止录音后的等待时间 */
+/** 录音开始时后台预热端侧 Whisper 模型 */
 export function preloadWhisper() {
   if (ready) return;
-  getWorker().postMessage({ type: "preload", hfHost: process.env.NEXT_PUBLIC_HF_ENDPOINT });
+  getWorker().postMessage({ type: "preload" });
 }
 
-/** 将录音 Blob 解码并重采样为 16 kHz 单声道 PCM */
-async function decodeTo16kMono(blob: Blob): Promise<Float32Array> {
-  const buf = await blob.arrayBuffer();
-  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const ctx = new AudioCtx();
-  try {
-    const decoded = await ctx.decodeAudioData(buf.slice(0));
-    const targetRate = 16000;
-    const frameCount = Math.max(1, Math.ceil(decoded.duration * targetRate));
-    const offline = new OfflineAudioContext(1, frameCount, targetRate);
-    const src = offline.createBufferSource();
-    src.buffer = decoded;
-    src.connect(offline.destination);
-    src.start(0);
-    const rendered = await offline.startRendering();
-    return new Float32Array(rendered.getChannelData(0));
-  } finally {
-    await ctx.close().catch(() => undefined);
+/** 将任意采样率的单声道 Float32Array 线性重采样为 16 kHz */
+export function downsampleTo16k(input: Float32Array, fromRate: number): Float32Array {
+  const targetRate = 16000;
+  if (fromRate === targetRate) return new Float32Array(input);
+  const ratio = fromRate / targetRate;
+  const outLen = Math.max(1, Math.floor(input.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const idx = i * ratio;
+    const i0 = Math.floor(idx);
+    const i1 = Math.min(i0 + 1, input.length - 1);
+    const frac = idx - i0;
+    out[i] = input[i0] * (1 - frac) + input[i1] * frac;
   }
+  return out;
 }
 
-export async function transcribeAudioBlob(blob: Blob): Promise<string> {
-  const pcm = await decodeTo16kMono(blob);
-  // 检测静音，避免空录音产生无意义转写
-  let peak = 0;
-  for (let i = 0; i < pcm.length; i += 4) {
-    const a = Math.abs(pcm[i]);
-    if (a > peak) peak = a;
-  }
-  if (peak < 0.004) {
-    throw new Error("未检测到有效声音，请确认麦克风未静音并靠近说话");
-  }
-
+/** 发送 16 kHz PCM 音频到 Whisper Worker 执行转写 */
+export function transcribePcm16k(pcm: Float32Array): Promise<string> {
+  const copy = new Float32Array(pcm);
   const id = ++seq;
   return new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    getWorker().postMessage(
-      { type: "transcribe", id, audio: pcm, hfHost: process.env.NEXT_PUBLIC_HF_ENDPOINT },
-      [pcm.buffer],
-    );
+    getWorker().postMessage({ type: "transcribe", id, audio: copy }, [copy.buffer]);
   });
 }

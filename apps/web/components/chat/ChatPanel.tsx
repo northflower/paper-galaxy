@@ -396,13 +396,13 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
             <RotateCcw className="h-3 w-3" /> 新对话
           </button>
         )}
-        {speech.transcribing && (
+        {(speech.transcribing || (speech.listening && speech.modelProgress !== null)) && (
           <div className="mb-2 flex items-center gap-2 rounded-lg border border-accent/25 bg-accent/10 px-2.5 py-1.5 text-[11px] text-accent">
             <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
             <span>
               {speech.modelProgress !== null
-                ? `首次加载端侧 Whisper 语音模型 ${Math.round(speech.modelProgress)}%（仅首次下载，后续离线秒转）…`
-                : "正在本地识别语音…"}
+                ? `首次加载端侧 Whisper 语音模型 ${Math.round(speech.modelProgress)}%（加载完成后将实时出字，后续离线秒转）…`
+                : "正在补全最终识别结果…"}
             </span>
           </div>
         )}
@@ -430,9 +430,9 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
             rows={1}
             placeholder={
               speech.listening
-                ? "正在录音，说完再点麦克风停止…"
+                ? "正在实时语音转文字，请说话…"
                 : speech.transcribing
-                  ? "正在本地识别语音…"
+                  ? "正在补全最终识别结果…"
                   : "输入问题…"
             }
             className="max-h-32 flex-1 resize-none bg-transparent px-1 py-1 text-sm outline-none placeholder:text-faint"

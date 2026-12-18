@@ -1,15 +1,17 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { onWhisperProgress, preloadWhisper, transcribeAudioBlob } from "@/lib/speech/transcribe";
+import {
+  downsampleTo16k,
+  isWhisperReady,
+  onWhisperProgress,
+  preloadWhisper,
+  transcribePcm16k,
+} from "@/lib/speech/transcribe";
 
 const MAX_RECORD_MS = 30_000;
-
-function pickMimeType(): string | undefined {
-  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") return undefined;
-  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
-  return candidates.find((t) => MediaRecorder.isTypeSupported(t));
-}
+const LIVE_INTERVAL_MS = 1200;
+const MAX_WINDOW_SAMPLES = 16000 * 25;
 
 function describeMicError(err: unknown): string {
   const name = (err as { name?: string })?.name;
@@ -26,10 +28,39 @@ function describeMicError(err: unknown): string {
   return "语音输入启动失败，请检查麦克风权限后重试";
 }
 
+function concatPcm(chunks: Float32Array[], maxSamples: number): Float32Array {
+  let total = 0;
+  for (const c of chunks) total += c.length;
+  const take = Math.min(total, maxSamples);
+  const out = new Float32Array(take);
+  let skip = total - take;
+  let offset = 0;
+  for (const c of chunks) {
+    if (skip >= c.length) {
+      skip -= c.length;
+      continue;
+    }
+    const slice = skip > 0 ? c.subarray(skip) : c;
+    skip = 0;
+    out.set(slice, offset);
+    offset += slice.length;
+  }
+  return out;
+}
+
+function hasSpeechEnergy(pcm: Float32Array): boolean {
+  let peak = 0;
+  for (let i = 0; i < pcm.length; i += 8) {
+    const a = Math.abs(pcm[i]);
+    if (a > peak) peak = a;
+  }
+  return peak >= 0.004;
+}
+
 /**
- * 通用端侧语音多模态 Hook（全浏览器/国内外通用，不依赖 Google 语音服务）：
- * - STT（语音输入）：MediaRecorder 录音 + 浏览器本地 Whisper（Transformers.js Web Worker）转写，音频不出本机
- * - TTS（语音播报）：浏览器原生 Web Speech Synthesis 朗读 AI 回答（自动清理 Markdown 与引用标记）
+ * 实时端侧语音多模态 Hook（全浏览器/国内外通用，不依赖 Google 语音服务）：
+ * - STT（实时语音转文字）：AudioContext 采集 16 kHz PCM + 端侧 Whisper 每 1.2s 滑窗实时出字，停止后补全尾句
+ * - TTS（语音播报）：Web Speech Synthesis 朗读 AI 回答（自动清理 Markdown 与引用标记）
  */
 export function useSpeech(onTranscript: (text: string) => void) {
   const [canListen, setCanListen] = useState(false);
@@ -40,10 +71,16 @@ export function useSpeech(onTranscript: (text: string) => void) {
   const [error, setError] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
 
-  const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
-  const chunksRef = useRef<Blob[]>([]);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const pcmChunksRef = useRef<Float32Array[]>([]);
+  const totalSamplesRef = useRef(0);
+  const lastSentSamplesRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const sessionIdRef = useRef(0);
   const prefixRef = useRef("");
+  const liveTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const maxTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const errTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cbRef = useRef(onTranscript);
@@ -63,10 +100,27 @@ export function useSpeech(onTranscript: (text: string) => void) {
     errTimerRef.current = setTimeout(() => setError(null), 8000);
   }, []);
 
-  const cleanupStream = useCallback(() => {
+  const stopAudioCapture = useCallback(() => {
+    if (liveTimerRef.current) {
+      clearInterval(liveTimerRef.current);
+      liveTimerRef.current = null;
+    }
     if (maxTimerRef.current) {
       clearTimeout(maxTimerRef.current);
       maxTimerRef.current = null;
+    }
+    if (processorRef.current) {
+      processorRef.current.onaudioprocess = null;
+      try {
+        processorRef.current.disconnect();
+      } catch {
+        // ignore
+      }
+      processorRef.current = null;
+    }
+    if (audioCtxRef.current) {
+      void audioCtxRef.current.close().catch(() => undefined);
+      audioCtxRef.current = null;
     }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
@@ -75,105 +129,152 @@ export function useSpeech(onTranscript: (text: string) => void) {
   }, []);
 
   useEffect(() => {
-    setCanListen(
-      typeof navigator !== "undefined" &&
-        !!navigator.mediaDevices?.getUserMedia &&
-        typeof MediaRecorder !== "undefined",
-    );
+    setCanListen(typeof navigator !== "undefined" && !!navigator.mediaDevices?.getUserMedia);
     setCanSpeak(typeof window !== "undefined" && typeof window.speechSynthesis !== "undefined");
     const offProgress = onWhisperProgress((p) => setModelProgress(p));
     return () => {
       offProgress();
-      if (recorderRef.current && recorderRef.current.state !== "inactive") {
-        recorderRef.current.onstop = null;
-        recorderRef.current.stop();
-      }
-      cleanupStream();
+      sessionIdRef.current += 1;
+      stopAudioCapture();
       if (errTimerRef.current) clearTimeout(errTimerRef.current);
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
       }
     };
-  }, [cleanupStream]);
+  }, [stopAudioCapture]);
+
+  const runLivePass = useCallback(async (sid: number) => {
+    if (inFlightRef.current || !isWhisperReady()) return;
+    // 至少新增 0.4 秒音频才触发一次实时更新
+    if (totalSamplesRef.current - lastSentSamplesRef.current < 6400) return;
+    const pcm = concatPcm(pcmChunksRef.current, MAX_WINDOW_SAMPLES);
+    if (pcm.length < 6400 || !hasSpeechEnergy(pcm)) return;
+
+    inFlightRef.current = true;
+    lastSentSamplesRef.current = totalSamplesRef.current;
+    try {
+      const spoken = await transcribePcm16k(pcm);
+      if (sid !== sessionIdRef.current || !spoken) return;
+      const prefix = prefixRef.current;
+      cbRef.current(prefix ? `${prefix} ${spoken}` : spoken);
+    } catch {
+      // 实时中间帧失败不打断录音，最终停止时会做完整识别并报错
+    } finally {
+      inFlightRef.current = false;
+    }
+  }, []);
+
+  const finishRecording = useCallback(
+    async (sid: number) => {
+      stopAudioCapture();
+      setListening(false);
+      const pcm = concatPcm(pcmChunksRef.current, MAX_WINDOW_SAMPLES);
+      pcmChunksRef.current = [];
+      totalSamplesRef.current = 0;
+      lastSentSamplesRef.current = 0;
+
+      if (pcm.length < 4800) {
+        showError("录音时间过短，请点击麦克风后说话");
+        return;
+      }
+      if (!hasSpeechEnergy(pcm)) {
+        showError("未检测到有效声音，请确认麦克风未静音并靠近说话");
+        return;
+      }
+
+      setTranscribing(true);
+      try {
+        const spoken = await transcribePcm16k(pcm);
+        if (sid !== sessionIdRef.current) return;
+        if (!spoken) {
+          showError("未能识别出文字，请靠近麦克风清晰说出问题后重试");
+        } else {
+          const prefix = prefixRef.current;
+          cbRef.current(prefix ? `${prefix} ${spoken}` : spoken);
+        }
+      } catch (err) {
+        if (sid === sessionIdRef.current) showError(describeMicError(err));
+      } finally {
+        if (sid === sessionIdRef.current) setTranscribing(false);
+      }
+    },
+    [stopAudioCapture, showError],
+  );
 
   const toggleListen = useCallback(
     async (currentInput = "") => {
       clearError();
       if (transcribing) return;
 
-      // 正在录音 -> 停止录音并触发本地 Whisper 转写
       if (listening) {
-        if (recorderRef.current && recorderRef.current.state !== "inactive") {
-          recorderRef.current.stop();
-        }
-        setListening(false);
+        const sid = sessionIdRef.current;
+        await finishRecording(sid);
         return;
       }
 
-      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      if (!navigator.mediaDevices?.getUserMedia) {
         showError("当前环境不支持麦克风录音（请使用 HTTPS 或 localhost 访问）");
         return;
       }
 
+      const sid = ++sessionIdRef.current;
       try {
-        // 录音启动时同步在后台预热端侧 Whisper 模型
+        // 同步预热端侧 Whisper 模型（通过同源代理下载并缓存）
         preloadWhisper();
-        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        });
+        if (sid !== sessionIdRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
         streamRef.current = stream;
-        chunksRef.current = [];
+        pcmChunksRef.current = [];
+        totalSamplesRef.current = 0;
+        lastSentSamplesRef.current = 0;
+        inFlightRef.current = false;
         prefixRef.current = currentInput.trim();
 
-        const mimeType = pickMimeType();
-        const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
-        recorderRef.current = recorder;
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        const ctx = new AudioCtx();
+        if (ctx.state === "suspended") await ctx.resume();
+        audioCtxRef.current = ctx;
 
-        recorder.ondataavailable = (e) => {
-          if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
+        const source = ctx.createMediaStreamSource(stream);
+        const processor = ctx.createScriptProcessor(4096, 1, 1);
+        const silentGain = ctx.createGain();
+        silentGain.gain.value = 0;
+
+        processor.onaudioprocess = (ev) => {
+          const raw = ev.inputBuffer.getChannelData(0);
+          const pcm16 = downsampleTo16k(raw, ctx.sampleRate);
+          pcmChunksRef.current.push(pcm16);
+          totalSamplesRef.current += pcm16.length;
         };
 
-        recorder.onstop = async () => {
-          cleanupStream();
-          const recorded = chunksRef.current;
-          chunksRef.current = [];
-          if (recorded.length === 0) return;
+        source.connect(processor);
+        processor.connect(silentGain);
+        silentGain.connect(ctx.destination);
+        processorRef.current = processor;
 
-          const blob = new Blob(recorded, { type: recorder.mimeType || "audio/webm" });
-          if (blob.size < 400) {
-            showError("录音时间过短，请点击麦克风后说完再点击停止");
-            return;
-          }
-
-          setTranscribing(true);
-          try {
-            const spoken = await transcribeAudioBlob(blob);
-            if (!spoken) {
-              showError("未能识别出文字，请靠近麦克风清晰说出问题后重试");
-            } else {
-              const prefix = prefixRef.current;
-              cbRef.current(prefix ? `${prefix} ${spoken}` : spoken);
-            }
-          } catch (err) {
-            showError(describeMicError(err));
-          } finally {
-            setTranscribing(false);
-          }
-        };
-
-        recorder.start(250);
         setListening(true);
+        // 每 1.2 秒实时滑窗识别，一边说话一边往输入框出字
+        liveTimerRef.current = setInterval(() => {
+          void runLivePass(sid);
+        }, LIVE_INTERVAL_MS);
+
         maxTimerRef.current = setTimeout(() => {
-          if (recorderRef.current && recorderRef.current.state !== "inactive") {
-            recorderRef.current.stop();
-            setListening(false);
+          if (sid === sessionIdRef.current) {
+            void finishRecording(sid);
           }
         }, MAX_RECORD_MS);
       } catch (err) {
-        cleanupStream();
+        stopAudioCapture();
         setListening(false);
         showError(describeMicError(err));
       }
     },
-    [listening, transcribing, clearError, showError, cleanupStream],
+    [listening, transcribing, clearError, showError, runLivePass, finishRecording, stopAudioCapture],
   );
 
   const toggleSpeak = useCallback(
