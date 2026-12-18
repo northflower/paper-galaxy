@@ -396,6 +396,16 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
             <RotateCcw className="h-3 w-3" /> 新对话
           </button>
         )}
+        {speech.transcribing && (
+          <div className="mb-2 flex items-center gap-2 rounded-lg border border-accent/25 bg-accent/10 px-2.5 py-1.5 text-[11px] text-accent">
+            <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+            <span>
+              {speech.modelProgress !== null
+                ? `首次加载端侧 Whisper 语音模型 ${Math.round(speech.modelProgress)}%（仅首次下载，后续离线秒转）…`
+                : "正在本地识别语音…"}
+            </span>
+          </div>
+        )}
         {speech.error && (
           <div className="mb-2 flex items-start justify-between gap-2 rounded-lg border border-amber-400/25 bg-amber-400/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-200">
             <span>{speech.error}</span>
@@ -418,21 +428,34 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
               }
             }}
             rows={1}
-            placeholder={speech.listening ? "正在聆听，请说话…" : "输入问题…"}
+            placeholder={
+              speech.listening
+                ? "正在录音，说完再点麦克风停止…"
+                : speech.transcribing
+                  ? "正在本地识别语音…"
+                  : "输入问题…"
+            }
             className="max-h-32 flex-1 resize-none bg-transparent px-1 py-1 text-sm outline-none placeholder:text-faint"
           />
           {speech.canListen && !busy && (
             <button
               type="button"
-              aria-label={speech.listening ? "停止语音输入" : "语音提问"}
-              title={speech.listening ? "停止语音输入" : "语音提问（Web Speech API）"}
-              onClick={() => speech.toggleListen(input)}
+              disabled={speech.transcribing}
+              aria-label={speech.listening ? "停止录音并识别" : "端侧语音提问"}
+              title={speech.listening ? "点击停止录音并本地转写" : "端侧 Whisper 语音提问（离线可用）"}
+              onClick={() => void speech.toggleListen(input)}
               className={clsx(
-                "rounded-lg p-2 transition",
+                "rounded-lg p-2 transition disabled:opacity-50",
                 speech.listening ? "animate-pulse bg-red-500/20 text-red-300" : "text-muted hover:bg-white/[0.06] hover:text-fg",
               )}
             >
-              {speech.listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+              {speech.transcribing ? (
+                <Loader2 className="h-4 w-4 animate-spin text-accent" />
+              ) : speech.listening ? (
+                <MicOff className="h-4 w-4" />
+              ) : (
+                <Mic className="h-4 w-4" />
+              )}
             </button>
           )}
           {busy ? (

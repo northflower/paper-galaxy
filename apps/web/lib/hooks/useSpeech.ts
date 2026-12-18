@@ -1,62 +1,50 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { onWhisperProgress, preloadWhisper, transcribeAudioBlob } from "@/lib/speech/transcribe";
 
-interface SpeechRecognitionEventLike {
-  results: {
-    length: number;
-    [index: number]: { isFinal: boolean; [alt: number]: { transcript: string } };
-  };
+const MAX_RECORD_MS = 30_000;
+
+function pickMimeType(): string | undefined {
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") return undefined;
+  const candidates = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+  return candidates.find((t) => MediaRecorder.isTypeSupported(t));
 }
 
-interface SpeechRecognitionErrorEventLike {
-  error?: string;
-}
-
-interface SpeechRecognitionLike {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  onresult: ((e: SpeechRecognitionEventLike) => void) | null;
-  onerror: ((e: SpeechRecognitionErrorEventLike) => void) | null;
-  onend: (() => void) | null;
-  start(): void;
-  stop(): void;
-  abort?: () => void;
-}
-
-type RecognitionCtor = new () => SpeechRecognitionLike;
-
-function describeSpeechError(code?: string): string | null {
-  if (!code || code === "aborted") return null;
-  if (code === "network" || code === "service-not-allowed") {
-    return "浏览器在线语音服务不可用（Edge/Chrome 内置识别依赖外部语音接口），可改用系统听写（Win+H）或手机键盘语音输入";
-  }
-  if (code === "not-allowed") {
+function describeMicError(err: unknown): string {
+  const name = (err as { name?: string })?.name;
+  if (name === "NotAllowedError" || name === "PermissionDeniedError") {
     return "未获得麦克风权限，请在浏览器地址栏允许麦克风访问（需 HTTPS 或 localhost）";
   }
-  if (code === "audio-capture") {
-    return "未检测到可用麦克风设备，请检查系统录音设备设置";
+  if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+    return "未检测到可用麦克风设备，请检查系统录音设置";
   }
-  if (code === "no-speech") {
-    return "未检测到语音输入，请靠近麦克风重试";
+  if (name === "NotReadableError" || name === "TrackStartError") {
+    return "麦克风被其他应用占用，请关闭占用程序后重试";
   }
-  return `语音识别失败（${code}），可改用系统听写（Win+H）或文字输入`;
+  if (err instanceof Error && err.message) return err.message;
+  return "语音输入启动失败，请检查麦克风权限后重试";
 }
 
 /**
- * 浏览器原生 Web Speech API 语音多模态 Hook（零额外 API 费用）：
- * - STT（语音输入）：支持中英混合口述提问，保留已有前缀并自动回填输入框，异常时给出明确诊断提示
- * - TTS（语音播报）：朗读 AI 回答（自动清理 Markdown 与引用标记）
+ * 通用端侧语音多模态 Hook（全浏览器/国内外通用，不依赖 Google 语音服务）：
+ * - STT（语音输入）：MediaRecorder 录音 + 浏览器本地 Whisper（Transformers.js Web Worker）转写，音频不出本机
+ * - TTS（语音播报）：浏览器原生 Web Speech Synthesis 朗读 AI 回答（自动清理 Markdown 与引用标记）
  */
 export function useSpeech(onTranscript: (text: string) => void) {
   const [canListen, setCanListen] = useState(false);
   const [canSpeak, setCanSpeak] = useState(false);
   const [listening, setListening] = useState(false);
+  const [transcribing, setTranscribing] = useState(false);
+  const [modelProgress, setModelProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
-  const recRef = useRef<SpeechRecognitionLike | null>(null);
+
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
   const prefixRef = useRef("");
+  const maxTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const errTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const cbRef = useRef(onTranscript);
   cbRef.current = onTranscript;
@@ -75,74 +63,117 @@ export function useSpeech(onTranscript: (text: string) => void) {
     errTimerRef.current = setTimeout(() => setError(null), 8000);
   }, []);
 
+  const cleanupStream = useCallback(() => {
+    if (maxTimerRef.current) {
+      clearTimeout(maxTimerRef.current);
+      maxTimerRef.current = null;
+    }
+    if (streamRef.current) {
+      streamRef.current.getTracks().forEach((t) => t.stop());
+      streamRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
-    const win = window as unknown as { SpeechRecognition?: RecognitionCtor; webkitSpeechRecognition?: RecognitionCtor };
-    setCanListen(!!(win.SpeechRecognition || win.webkitSpeechRecognition));
-    setCanSpeak(typeof window.speechSynthesis !== "undefined");
+    setCanListen(
+      typeof navigator !== "undefined" &&
+        !!navigator.mediaDevices?.getUserMedia &&
+        typeof MediaRecorder !== "undefined",
+    );
+    setCanSpeak(typeof window !== "undefined" && typeof window.speechSynthesis !== "undefined");
+    const offProgress = onWhisperProgress((p) => setModelProgress(p));
     return () => {
-      recRef.current?.abort?.();
-      recRef.current?.stop();
+      offProgress();
+      if (recorderRef.current && recorderRef.current.state !== "inactive") {
+        recorderRef.current.onstop = null;
+        recorderRef.current.stop();
+      }
+      cleanupStream();
       if (errTimerRef.current) clearTimeout(errTimerRef.current);
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
       }
     };
-  }, []);
+  }, [cleanupStream]);
 
   const toggleListen = useCallback(
-    (currentInput = "") => {
+    async (currentInput = "") => {
       clearError();
-      if (listening) {
-        recRef.current?.stop();
-        setListening(false);
-        return;
-      }
-      const win = window as unknown as { SpeechRecognition?: RecognitionCtor; webkitSpeechRecognition?: RecognitionCtor };
-      const Ctor = win.SpeechRecognition || win.webkitSpeechRecognition;
-      if (!Ctor) {
-        showError("当前浏览器不支持 Web Speech 语音输入，可改用系统听写（Win+H）");
-        return;
-      }
-      // 先中止残留实例，防止旧 onend 竞态覆盖新状态
-      if (recRef.current) {
-        try {
-          recRef.current.abort?.();
-        } catch {
-          // ignore
-        }
-      }
-      const rec = new Ctor();
-      rec.lang = "zh-CN";
-      rec.continuous = false;
-      rec.interimResults = true;
-      prefixRef.current = currentInput.trim();
+      if (transcribing) return;
 
-      rec.onresult = (e) => {
-        let text = "";
-        for (let i = 0; i < e.results.length; i++) text += e.results[i][0]?.transcript ?? "";
-        const spoken = text.trim();
-        if (!spoken) return;
-        const prefix = prefixRef.current;
-        cbRef.current(prefix ? `${prefix} ${spoken}` : spoken);
-      };
-      rec.onerror = (e) => {
-        if (recRef.current === rec) setListening(false);
-        const msg = describeSpeechError(e?.error);
-        if (msg) showError(msg);
-      };
-      rec.onend = () => {
-        if (recRef.current === rec) setListening(false);
-      };
-      recRef.current = rec;
-      try {
-        rec.start();
-        setListening(true);
-      } catch {
+      // 正在录音 -> 停止录音并触发本地 Whisper 转写
+      if (listening) {
+        if (recorderRef.current && recorderRef.current.state !== "inactive") {
+          recorderRef.current.stop();
+        }
         setListening(false);
-        showError("无法启动语音输入，请确认麦克风未被其他应用占用");
+        return;
+      }
+
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+        showError("当前环境不支持麦克风录音（请使用 HTTPS 或 localhost 访问）");
+        return;
+      }
+
+      try {
+        // 录音启动时同步在后台预热端侧 Whisper 模型
+        preloadWhisper();
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        streamRef.current = stream;
+        chunksRef.current = [];
+        prefixRef.current = currentInput.trim();
+
+        const mimeType = pickMimeType();
+        const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
+        recorderRef.current = recorder;
+
+        recorder.ondataavailable = (e) => {
+          if (e.data && e.data.size > 0) chunksRef.current.push(e.data);
+        };
+
+        recorder.onstop = async () => {
+          cleanupStream();
+          const recorded = chunksRef.current;
+          chunksRef.current = [];
+          if (recorded.length === 0) return;
+
+          const blob = new Blob(recorded, { type: recorder.mimeType || "audio/webm" });
+          if (blob.size < 400) {
+            showError("录音时间过短，请点击麦克风后说完再点击停止");
+            return;
+          }
+
+          setTranscribing(true);
+          try {
+            const spoken = await transcribeAudioBlob(blob);
+            if (!spoken) {
+              showError("未能识别出文字，请靠近麦克风清晰说出问题后重试");
+            } else {
+              const prefix = prefixRef.current;
+              cbRef.current(prefix ? `${prefix} ${spoken}` : spoken);
+            }
+          } catch (err) {
+            showError(describeMicError(err));
+          } finally {
+            setTranscribing(false);
+          }
+        };
+
+        recorder.start(250);
+        setListening(true);
+        maxTimerRef.current = setTimeout(() => {
+          if (recorderRef.current && recorderRef.current.state !== "inactive") {
+            recorderRef.current.stop();
+            setListening(false);
+          }
+        }, MAX_RECORD_MS);
+      } catch (err) {
+        cleanupStream();
+        setListening(false);
+        showError(describeMicError(err));
       }
     },
-    [listening, clearError, showError],
+    [listening, transcribing, clearError, showError, cleanupStream],
   );
 
   const toggleSpeak = useCallback(
@@ -172,5 +203,16 @@ export function useSpeech(onTranscript: (text: string) => void) {
     [speakingId],
   );
 
-  return { canListen, canSpeak, listening, error, clearError, speakingId, toggleListen, toggleSpeak };
+  return {
+    canListen,
+    canSpeak,
+    listening,
+    transcribing,
+    modelProgress,
+    error,
+    clearError,
+    speakingId,
+    toggleListen,
+    toggleSpeak,
+  };
 }
