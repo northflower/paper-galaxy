@@ -18,23 +18,34 @@ export async function GET(_req: Request, context: { params: Promise<{ path: stri
     return new Response("Invalid file segment", { status: 400 });
   }
 
-  const upstream = `https://huggingface.co/${ALLOWED_MODEL}/resolve/main/${fileSegments.join("/")}`;
-  try {
-    const res = await fetch(upstream, {
-      redirect: "follow",
-      headers: { "User-Agent": "PaperGalaxy/2.0" },
-    });
-    if (!res.ok) {
-      return new Response(`Upstream ${res.status}`, { status: res.status === 404 ? 404 : 502 });
+  const rel = `${ALLOWED_MODEL}/resolve/main/${fileSegments.join("/")}`;
+  const upstreams = [`https://huggingface.co/${rel}`, `https://hf-mirror.com/${rel}`];
+
+  let sawNotFound = false;
+  for (const upstream of upstreams) {
+    try {
+      const res = await fetch(upstream, {
+        redirect: "follow",
+        headers: { "User-Agent": "PaperGalaxy/2.0" },
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (res.status === 404) {
+        sawNotFound = true;
+        continue;
+      }
+      if (!res.ok) continue;
+      const headers = new Headers();
+      const ct = res.headers.get("content-type");
+      if (ct) headers.set("content-type", ct);
+      const cl = res.headers.get("content-length");
+      if (cl) headers.set("content-length", cl);
+      headers.set("cache-control", "public, max-age=31536000, immutable");
+      return new Response(res.body, { status: 200, headers });
+    } catch {
+      // 自动回退到下一个镜像源（兼顾海外部署与国内本地运行）
     }
-    const headers = new Headers();
-    const ct = res.headers.get("content-type");
-    if (ct) headers.set("content-type", ct);
-    const cl = res.headers.get("content-length");
-    if (cl) headers.set("content-length", cl);
-    headers.set("cache-control", "public, max-age=31536000, immutable");
-    return new Response(res.body, { status: 200, headers });
-  } catch (err) {
-    return new Response(err instanceof Error ? err.message : "Proxy fetch failed", { status: 502 });
   }
+  return new Response(sawNotFound ? "Not found" : "Proxy fetch failed", {
+    status: sawNotFound ? 404 : 502,
+  });
 }

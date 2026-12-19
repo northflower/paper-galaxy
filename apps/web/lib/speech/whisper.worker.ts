@@ -5,20 +5,31 @@
  * 首次加载后由浏览器 Cache API 持久化缓存，后续实时流式转写秒级出字。
  */
 
-const WHISPER_TRANSFORMERS_URL = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.5.0";
 const WHISPER_MODEL_ID = "Xenova/whisper-tiny";
 
 type Transcriber = (
   audio: Float32Array,
-  opts?: { language?: string; task?: string; return_timestamps?: boolean },
+  opts?: {
+    language?: string;
+    task?: string;
+    return_timestamps?: boolean;
+    condition_on_previous_text?: boolean;
+  },
 ) => Promise<{ text?: string }>;
 
 let transcriberPromise: Promise<Transcriber> | null = null;
 
 function getTranscriber() {
   transcriberPromise ??= (async () => {
-    const url = WHISPER_TRANSFORMERS_URL;
-    const { pipeline, env } = await import(/* webpackIgnore: true */ url);
+    const assetBase = `${self.location.origin}/api/stt-asset/`;
+    // 全部通过同源代理加载 JS 与 ONNX WASM，彻底摆脱国内访问 cdn.jsdelivr.net 被阻断的问题
+    const { pipeline, env } = await import(/* webpackIgnore: true */ `${assetBase}transformers.web.min.js`);
+
+    if (env?.backends?.onnx?.wasm) {
+      env.backends.onnx.wasm.wasmPaths = assetBase;
+      env.backends.onnx.wasm.numThreads = 1;
+      env.backends.onnx.wasm.proxy = false;
+    }
 
     const files = new Map<string, { loaded: number; total: number }>();
     const progress_callback = (p: { status: string; file?: string; loaded?: number; total?: number }) => {
@@ -51,8 +62,9 @@ function getTranscriber() {
       self.postMessage({ type: "ready" });
       return pipe;
     } catch {
+      // 同源代理失败时回退国内可访问的 hf-mirror.com
       env.allowRemoteModels = true;
-      env.remoteHost = "https://huggingface.co/";
+      env.remoteHost = "https://hf-mirror.com/";
       const pipe = (await pipeline("automatic-speech-recognition", WHISPER_MODEL_ID, {
         device: "wasm",
         dtype: {
@@ -101,8 +113,9 @@ async function drainQueue() {
       try {
         // 30 秒以内短句直接整段推理（串行执行，避免 ONNX Runtime WASM 并发冲突/卡死）
         const out = await transcriber(job.audio, {
-          language: "chinese",
+          language: "zh",
           task: "transcribe",
+          condition_on_previous_text: false,
         });
         const text = (out?.text ?? "")
           .replace(/\[[^\]]*\]/g, "")

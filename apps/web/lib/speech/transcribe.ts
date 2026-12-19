@@ -1,9 +1,11 @@
 "use client";
 
+import { aiHeaders } from "@/stores/settings";
+
 /**
- * 端侧实时语音识别客户端：
- * - 单例 Whisper Web Worker
- * - 抗混叠降采样至 16 kHz + 自动增益归一化（解决笔记本麦克风音量偏低导致识别残缺）
+ * 端侧 + 云端混合语音识别客户端（中国大陆网络直连可用）：
+ * - 云端优先：将 16 kHz PCM 编码为极小 WAV，经同源 /api/stt 转发至已配置的 OpenAI 兼容语音接口
+ * - 端侧兜底：单例 Whisper Web Worker，JS / WASM / 模型权重全部走同源代理，不依赖外网 CDN
  */
 
 type Pending = {
@@ -152,6 +154,62 @@ export function normalizePcm(pcm: Float32Array): Float32Array {
     out[i] = Math.tanh(trimmed[i] * gain);
   }
   return out;
+}
+
+/** 将 16 kHz 单声道 Float32Array 编码为 16-bit PCM WAV（5 秒约 160 KB） */
+export function encodeWav16k(pcm: Float32Array, sampleRate = 16000): Blob {
+  const numSamples = pcm.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, s: string) => {
+    for (let i = 0; i < s.length; i++) view.setUint8(offset + i, s.charCodeAt(i));
+  };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true); // byte rate
+  view.setUint16(32, 2, true); // block align
+  view.setUint16(34, 16, true); // bits per sample
+  writeStr(36, "data");
+  view.setUint32(40, numSamples * 2, true);
+
+  let offset = 44;
+  for (let i = 0; i < numSamples; i++, offset += 2) {
+    const s = Math.max(-1, Math.min(1, pcm[i]));
+    view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7fff, true);
+  }
+  return new Blob([buffer], { type: "audio/wav" });
+}
+
+/** 优先尝试同源云端 /api/stt（硅基流动 SenseVoiceSmall / 智谱 / OpenAI / Groq 等） */
+export async function transcribeCloudPcm16k(
+  pcm: Float32Array,
+): Promise<{ supported: boolean; text: string }> {
+  const normalized = normalizePcm(pcm);
+  if (normalized.length < 3200) return { supported: false, text: "" };
+  const wav = encodeWav16k(normalized, 16000);
+  const form = new FormData();
+  form.append("file", wav, "speech.wav");
+
+  try {
+    const res = await fetch("/api/stt", {
+      method: "POST",
+      headers: aiHeaders(),
+      body: form,
+    });
+    if (!res.ok) return { supported: false, text: "" };
+    const data = (await res.json()) as { supported?: boolean; text?: string };
+    if (!data.supported) return { supported: false, text: "" };
+    return { supported: true, text: (data.text ?? "").trim() };
+  } catch {
+    return { supported: false, text: "" };
+  }
 }
 
 /** 发送 16 kHz PCM 音频到 Whisper Worker 执行转写（带超时保护，永不无限转圈） */
