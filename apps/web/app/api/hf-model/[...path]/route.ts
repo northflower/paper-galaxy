@@ -1,8 +1,8 @@
 /**
- * 同源端侧语音模型代理（严格白名单，仅限 Xenova/whisper-tiny）：
+ * 同源端侧语音模型代理（严格白名单，仅限官方开源 Whisper 语音模型）：
  * 解决国内网络直连 huggingface.co 失败或镜像站 308 跳转导致浏览器端无法加载模型的问题。
  */
-const ALLOWED_MODEL = "Xenova/whisper-tiny";
+const ALLOWED_MODELS = new Set(["onnx-community/whisper-base", "Xenova/whisper-tiny"]);
 const SAFE_SEGMENT = /^[a-zA-Z0-9._-]+$/;
 
 export async function GET(_req: Request, context: { params: Promise<{ path: string[] }> }) {
@@ -10,7 +10,8 @@ export async function GET(_req: Request, context: { params: Promise<{ path: stri
   if (!Array.isArray(path) || path.length < 3) {
     return new Response("Invalid model path", { status: 400 });
   }
-  if (`${path[0]}/${path[1]}` !== ALLOWED_MODEL) {
+  const modelId = `${path[0]}/${path[1]}`;
+  if (!ALLOWED_MODELS.has(modelId)) {
     return new Response("Model not allowed", { status: 403 });
   }
   const fileSegments = path.slice(2);
@@ -18,7 +19,7 @@ export async function GET(_req: Request, context: { params: Promise<{ path: stri
     return new Response("Invalid file segment", { status: 400 });
   }
 
-  const rel = `${ALLOWED_MODEL}/resolve/main/${fileSegments.join("/")}`;
+  const rel = `${modelId}/resolve/main/${fileSegments.join("/")}`;
   const upstreams = [`https://huggingface.co/${rel}`, `https://hf-mirror.com/${rel}`];
 
   let sawNotFound = false;

@@ -5,7 +5,7 @@
  * 首次加载后由浏览器 Cache API 持久化缓存，后续实时流式转写秒级出字。
  */
 
-const WHISPER_MODEL_ID = "Xenova/whisper-tiny";
+const WHISPER_MODEL_ID = "onnx-community/whisper-base";
 
 type Transcriber = (
   audio: Float32Array,
@@ -18,6 +18,15 @@ type Transcriber = (
 ) => Promise<{ text?: string }>;
 
 let transcriberPromise: Promise<Transcriber> | null = null;
+
+async function hasWebGpu(): Promise<boolean> {
+  try {
+    const gpu = (self.navigator as Navigator & { gpu?: { requestAdapter?: () => Promise<unknown> } })?.gpu;
+    return !!(gpu?.requestAdapter && (await gpu.requestAdapter()));
+  } catch {
+    return false;
+  }
+}
 
 function getTranscriber() {
   transcriberPromise ??= (async () => {
@@ -44,35 +53,48 @@ function getTranscriber() {
       self.postMessage({ type: "progress", progress: Math.min(99, (loaded / total) * 100) });
     };
 
+    const loadModel = async (localOnly: boolean) => {
+      // 按 HuggingFace whisper-web 官方最佳实践：encoder 保持 fp16/fp32（绝不量化为 q8），仅 decoder 用 q8
+      if (await hasWebGpu()) {
+        try {
+          return (await pipeline("automatic-speech-recognition", WHISPER_MODEL_ID, {
+            device: "webgpu",
+            dtype: {
+              encoder_model: "fp16",
+              decoder_model_merged: "q8",
+            },
+            ...(localOnly ? { local_files_only: true } : {}),
+            progress_callback,
+          })) as Transcriber;
+        } catch {
+          // WebGPU 不可用时自动降级 WASM
+        }
+      }
+      return (await pipeline("automatic-speech-recognition", WHISPER_MODEL_ID, {
+        device: "wasm",
+        dtype: {
+          encoder_model: "fp32",
+          decoder_model_merged: "q8",
+        },
+        ...(localOnly ? { local_files_only: true } : {}),
+        progress_callback,
+      })) as Transcriber;
+    };
+
     // 优先走同源代理 /api/hf-model/（国内外均直达、无 CORS/308 跳转问题）
     env.allowLocalModels = true;
     env.localModelPath = `${self.location.origin}/api/hf-model/`;
     env.allowRemoteModels = false;
 
     try {
-      const pipe = (await pipeline("automatic-speech-recognition", WHISPER_MODEL_ID, {
-        device: "wasm",
-        dtype: {
-          encoder_model: "q8",
-          decoder_model_merged: "q8",
-        },
-        local_files_only: true,
-        progress_callback,
-      })) as Transcriber;
+      const pipe = await loadModel(true);
       self.postMessage({ type: "ready" });
       return pipe;
     } catch {
       // 同源代理失败时回退国内可访问的 hf-mirror.com
       env.allowRemoteModels = true;
       env.remoteHost = "https://hf-mirror.com/";
-      const pipe = (await pipeline("automatic-speech-recognition", WHISPER_MODEL_ID, {
-        device: "wasm",
-        dtype: {
-          encoder_model: "q8",
-          decoder_model_merged: "q8",
-        },
-        progress_callback,
-      })) as Transcriber;
+      const pipe = await loadModel(false);
       self.postMessage({ type: "ready" });
       return pipe;
     }
@@ -119,7 +141,7 @@ async function drainQueue() {
         });
         const text = (out?.text ?? "")
           .replace(/\[[^\]]*\]/g, "")
-          .replace(/\((?:音乐|掌声|笑声|空白|music|applause|blank_audio)\)/gi, "")
+          .replace(/[（(](?:音乐|音樂|掌声|掌聲|笑声|笑聲|空白|字幕[^)）]*|music|applause|blank_audio)[)）]/gi, "")
           .trim();
         self.postMessage({ type: "result", id: job.id, text });
       } catch (err) {
