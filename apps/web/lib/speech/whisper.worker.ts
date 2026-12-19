@@ -22,8 +22,8 @@ let transcriberPromise: Promise<Transcriber> | null = null;
 function getTranscriber() {
   transcriberPromise ??= (async () => {
     const assetBase = `${self.location.origin}/api/stt-asset/`;
-    // 全部通过同源代理加载 JS 与 ONNX WASM，彻底摆脱国内访问 cdn.jsdelivr.net 被阻断的问题
-    const { pipeline, env } = await import(/* webpackIgnore: true */ `${assetBase}transformers.web.min.js`);
+    // 必须使用自包含的 transformers.min.js（transformers.web.min.js 含未打包的 onnxruntime-common 裸导入，Worker 中会报错）
+    const { pipeline, env } = await import(/* webpackIgnore: true */ `${assetBase}transformers.min.js`);
 
     if (env?.backends?.onnx?.wasm) {
       env.backends.onnx.wasm.wasmPaths = assetBase;

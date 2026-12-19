@@ -3,7 +3,7 @@
  * 解决中国大陆网络访问 cdn.jsdelivr.net 被阻断或超时导致浏览器端无法加载 JS / WASM 的问题。
  */
 const ALLOWED_FILES: Record<string, string> = {
-  "transformers.web.min.js": "application/javascript; charset=utf-8",
+  "transformers.min.js": "application/javascript; charset=utf-8",
   "ort-wasm-simd-threaded.jsep.mjs": "application/javascript; charset=utf-8",
   "ort-wasm-simd-threaded.jsep.wasm": "application/wasm",
 };

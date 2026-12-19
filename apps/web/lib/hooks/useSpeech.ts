@@ -14,49 +14,6 @@ const MAX_RECORD_MS = 28_000;
 const LIVE_INTERVAL_MS = 1400;
 const MAX_WINDOW_SAMPLES = 16000 * 28;
 
-interface NativeRecognitionEvent {
-  results: {
-    length: number;
-    [index: number]: {
-      isFinal: boolean;
-      [alt: number]: { transcript: string };
-    };
-  };
-}
-
-interface NativeRecognition {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  onresult: ((ev: NativeRecognitionEvent) => void) | null;
-  onerror: ((ev: { error?: string }) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-}
-
-type NativeRecognitionCtor = new () => NativeRecognition;
-
-/**
- * 仅在原生引擎可直连中国大陆网络的浏览器启用 Web Speech API：
- * - Edge（微软 Azure 语音服务，国内直连秒出字）
- * - Safari（苹果 Siri 语音服务，国内直连秒出字）
- * Chrome 原生走 Google 语音接口（国内被墙），直接跳过走「云端 /api/stt -> 同源端侧 Whisper」。
- */
-function getChinaFriendlyNativeSpeechCtor(): NativeRecognitionCtor | null {
-  if (typeof window === "undefined" || typeof navigator === "undefined") return null;
-  const ua = navigator.userAgent || "";
-  const isEdge = /\bEdg\//.test(ua);
-  const isSafari = /Safari\//.test(ua) && !/(Chrome|Chromium|CriOS|Edg|OPR|Android)/.test(ua);
-  if (!isEdge && !isSafari) return null;
-  const w = window as unknown as {
-    SpeechRecognition?: NativeRecognitionCtor;
-    webkitSpeechRecognition?: NativeRecognitionCtor;
-  };
-  return w.SpeechRecognition ?? w.webkitSpeechRecognition ?? null;
-}
-
 function describeMicError(err: unknown): string {
   const name = (err as { name?: string })?.name;
   if (name === "NotAllowedError" || name === "PermissionDeniedError") {
@@ -121,9 +78,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
   const sourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const processorRef = useRef<ScriptProcessorNode | null>(null);
   const gainRef = useRef<GainNode | null>(null);
-  const nativeRecRef = useRef<NativeRecognition | null>(null);
-  const nativeDisabledRef = useRef(false);
-  const preferLocalWhisperRef = useRef(false);
+  const cloudSupportedRef = useRef<boolean | null>(null);
 
   const pcmChunksRef = useRef<Float32Array[]>([]);
   const totalSamplesRef = useRef(0);
@@ -190,18 +145,6 @@ export function useSpeech(onTranscript: (text: string) => void) {
       void audioCtxRef.current.close().catch(() => undefined);
       audioCtxRef.current = null;
     }
-    if (nativeRecRef.current) {
-      const rec = nativeRecRef.current;
-      nativeRecRef.current = null;
-      rec.onresult = null;
-      rec.onerror = null;
-      rec.onend = null;
-      try {
-        rec.stop();
-      } catch {
-        // ignore
-      }
-    }
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -266,13 +209,13 @@ export function useSpeech(onTranscript: (text: string) => void) {
       try {
         let spoken = "";
         // 第一优先：走同源云端 /api/stt（硅基流动 / 智谱 / OpenAI / Groq 等，国内直连、秒级准确出字）
-        const cloud = await transcribeCloudPcm16k(pcm);
+        const cloud = cloudSupportedRef.current === false ? { supported: false, text: "" } : await transcribeCloudPcm16k(pcm);
         if (sid !== sessionIdRef.current) return;
+        cloudSupportedRef.current = cloud.supported;
         if (cloud.supported) {
           spoken = cloud.text;
         } else {
           // 第二兜底：100% 同源端侧 Whisper（JS / WASM / 模型全走同源代理，不依赖外网 CDN）
-          preferLocalWhisperRef.current = true;
           spoken = await transcribePcm16k(pcm, "final");
           if (sid !== sessionIdRef.current) return;
         }
@@ -301,66 +244,9 @@ export function useSpeech(onTranscript: (text: string) => void) {
       }
 
       if (listening) {
-        if (nativeRecRef.current) {
-          stopAudioCapture();
-          setListening(false);
-          return;
-        }
         const sid = sessionIdRef.current;
         await finishRecording(sid);
         return;
-      }
-
-      const sid = ++sessionIdRef.current;
-      prefixRef.current = currentInput.trim();
-
-      // 优先：Edge（微软 Azure）/ Safari（苹果 Siri）原生语音识别，中国大陆直连、零下载秒出字
-      const NativeCtor = !nativeDisabledRef.current ? getChinaFriendlyNativeSpeechCtor() : null;
-      if (NativeCtor) {
-        try {
-          const rec = new NativeCtor();
-          rec.lang = "zh-CN";
-          rec.continuous = true;
-          rec.interimResults = true;
-          rec.onresult = (ev) => {
-            if (sid !== sessionIdRef.current) return;
-            let text = "";
-            for (let i = 0; i < ev.results.length; i++) {
-              text += ev.results[i]?.[0]?.transcript ?? "";
-            }
-            const spoken = text.trim();
-            if (!spoken) return;
-            const prefix = prefixRef.current;
-            cbRef.current(prefix ? `${prefix} ${spoken}` : spoken);
-          };
-          rec.onerror = (ev) => {
-            if (sid !== sessionIdRef.current) return;
-            const code = ev.error || "";
-            if (code === "not-allowed" || code === "service-not-allowed") {
-              nativeDisabledRef.current = true;
-            } else if (code === "network" || code === "audio-capture") {
-              nativeDisabledRef.current = true;
-            }
-            stopAudioCapture();
-            setListening(false);
-            if (code === "not-allowed") {
-              showError("未获得麦克风权限，请在浏览器地址栏允许麦克风访问（需 HTTPS 或 localhost）");
-            } else if (code !== "aborted" && code !== "no-speech") {
-              showError("系统语音服务不可用，已切换为通用语音引擎，请再次点击麦克风说话");
-            }
-          };
-          rec.onend = () => {
-            if (sid !== sessionIdRef.current) return;
-            nativeRecRef.current = null;
-            setListening(false);
-          };
-          nativeRecRef.current = rec;
-          rec.start();
-          setListening(true);
-          return;
-        } catch {
-          nativeDisabledRef.current = true;
-        }
       }
 
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -368,8 +254,9 @@ export function useSpeech(onTranscript: (text: string) => void) {
         return;
       }
 
+      const sid = ++sessionIdRef.current;
       try {
-        if (preferLocalWhisperRef.current) preloadWhisper();
+        if (cloudSupportedRef.current !== true) preloadWhisper();
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
