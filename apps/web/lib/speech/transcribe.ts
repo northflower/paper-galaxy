@@ -27,15 +27,19 @@ export async function decodeAudioBlobTo16k(blob: Blob): Promise<Float32Array> {
       audio = new Float32Array(decoded.getChannelData(0));
     }
 
-    let peak = 0;
-    for (let i = 0; i < audio.length; i++) {
-      const a = Math.abs(audio[i]);
-      if (a > peak) peak = a;
+    // 按 98% 分位做线性增益（忽略鼠标点击瞬态尖峰，且绝不做 tanh 非线性失真）
+    const sampleStep = Math.max(1, Math.floor(audio.length / 4000));
+    const mags: number[] = [];
+    for (let i = 0; i < audio.length; i += sampleStep) {
+      mags.push(Math.abs(audio[i]));
     }
-    if (peak > 0.002 && peak < 0.25) {
-      const gain = Math.min(4, 0.7 / peak);
+    mags.sort((a, b) => a - b);
+    const p98 = mags[Math.min(mags.length - 1, Math.floor(mags.length * 0.98))] ?? 0;
+    if (p98 > 0.001 && p98 < 0.35) {
+      const gain = Math.min(12, 0.55 / p98);
       for (let i = 0; i < audio.length; i++) {
-        audio[i] *= gain;
+        const v = audio[i] * gain;
+        audio[i] = v > 0.98 ? 0.98 : v < -0.98 ? -0.98 : v;
       }
     }
     return audio;

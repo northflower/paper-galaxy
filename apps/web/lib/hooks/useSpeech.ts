@@ -48,10 +48,13 @@ export function useSpeech(onTranscript: (text: string) => void) {
   const [canSpeak, setCanSpeak] = useState(false);
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
+  const [level, setLevel] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
 
   const streamRef = useRef<MediaStream | null>(null);
+  const meterCtxRef = useRef<AudioContext | null>(null);
+  const meterTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const mimeRef = useRef<string>("audio/webm");
@@ -109,6 +112,15 @@ export function useSpeech(onTranscript: (text: string) => void) {
         }
       }
     }
+    if (meterTimerRef.current) {
+      clearInterval(meterTimerRef.current);
+      meterTimerRef.current = null;
+    }
+    if (meterCtxRef.current) {
+      void meterCtxRef.current.close().catch(() => undefined);
+      meterCtxRef.current = null;
+    }
+    setLevel(0);
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
@@ -257,7 +269,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
           audio: {
             channelCount: 1,
             echoCancellation: true,
-            noiseSuppression: true,
+            noiseSuppression: false,
             autoGainControl: true,
           },
         });
@@ -267,6 +279,29 @@ export function useSpeech(onTranscript: (text: string) => void) {
         }
 
         streamRef.current = stream;
+        // 只读电平监测，让用户直观看到当前系统麦克风是否正常收音
+        try {
+          const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+          const mCtx = new AudioCtx();
+          const mSrc = mCtx.createMediaStreamSource(stream);
+          const analyser = mCtx.createAnalyser();
+          analyser.fftSize = 256;
+          mSrc.connect(analyser);
+          meterCtxRef.current = mCtx;
+          const buf = new Uint8Array(analyser.fftSize);
+          meterTimerRef.current = setInterval(() => {
+            analyser.getByteTimeDomainData(buf);
+            let sum = 0;
+            for (let i = 0; i < buf.length; i++) {
+              const d = (buf[i] - 128) / 128;
+              sum += d * d;
+            }
+            const rms = Math.sqrt(sum / buf.length);
+            setLevel(Math.min(1, rms * 6));
+          }, 80);
+        } catch {
+          // 电平监测失败不影响录音
+        }
         chunksRef.current = [];
         lastLiveChunksRef.current = 0;
         const mimeType = pickRecorderMime();
@@ -342,6 +377,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
     canSpeak,
     listening,
     transcribing,
+    level,
     modelProgress: null as number | null,
     error,
     clearError,

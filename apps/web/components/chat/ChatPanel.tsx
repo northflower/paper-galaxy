@@ -396,7 +396,27 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
             <RotateCcw className="h-3 w-3" /> 新对话
           </button>
         )}
-        {(speech.transcribing || (speech.listening && speech.modelProgress !== null)) && (
+        {speech.listening && (
+          <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-red-400/25 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-200">
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 animate-pulse rounded-full bg-red-400" />
+              <span>正在聆听，请靠近麦克风清晰说话（再次点击停止）</span>
+            </div>
+            <div className="flex h-3 items-end gap-0.5" aria-label="麦克风音量">
+              {[0.12, 0.25, 0.42, 0.62, 0.82].map((th, idx) => (
+                <span
+                  key={idx}
+                  className={clsx(
+                    "w-1 rounded-full transition-all duration-75",
+                    speech.level >= th ? "bg-red-300" : "bg-red-300/20",
+                  )}
+                  style={{ height: `${35 + idx * 16}%` }}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+        {speech.transcribing && (
           <div className="mb-2 flex items-center gap-2 rounded-lg border border-accent/25 bg-accent/10 px-2.5 py-1.5 text-[11px] text-accent">
             <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
             <span>正在识别语音…</span>
