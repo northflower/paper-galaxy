@@ -400,7 +400,7 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
           <div className="mb-2 flex items-center justify-between gap-2 rounded-lg border border-red-400/25 bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-200">
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 animate-pulse rounded-full bg-red-400" />
-              <span>正在聆听，请靠近麦克风清晰说话（再次点击停止）</span>
+              <span>正在录音，说完后点击停止按钮转文字</span>
             </div>
             <div className="flex h-3 items-end gap-0.5" aria-label="麦克风音量">
               {[0.12, 0.25, 0.42, 0.62, 0.82].map((th, idx) => (
@@ -446,9 +446,9 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
             rows={1}
             placeholder={
               speech.listening
-                ? "正在实时语音转文字，请说话…"
+                ? "正在录音，说完后点击停止转文字…"
                 : speech.transcribing
-                  ? "正在补全最终识别结果…"
+                  ? "正在识别语音…"
                   : "输入问题…"
             }
             className="max-h-32 flex-1 resize-none bg-transparent px-1 py-1 text-sm outline-none placeholder:text-faint"
