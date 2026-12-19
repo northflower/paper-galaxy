@@ -1,15 +1,10 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  decodeAudioBlobTo16k,
-  onWhisperProgress,
-  preloadWhisper,
-  transcribeCloudPcm16k,
-  transcribePcm16k,
-} from "@/lib/speech/transcribe";
+import { decodeAudioBlobTo16k, transcribeViaServer } from "@/lib/speech/transcribe";
 
 const MAX_RECORD_MS = 28_000;
+const LIVE_INTERVAL_MS = 2_000;
 
 function describeMicError(err: unknown): string {
   const name = (err as { name?: string })?.name;
@@ -44,10 +39,8 @@ function pickRecorderMime(): string | undefined {
 }
 
 /**
- * 语音多模态 Hook（遵循 HuggingFace whisper-web 开源音频标准，国内外全浏览器通用）：
- * - STT：MediaRecorder 清晰录音 + 原生 AudioContext(16kHz).decodeAudioData() 无损重采样
- *   -> 优先同源云端 /api/stt（硅基流动 / 智谱 / OpenAI / Groq 等）
- *   -> 自动兜底 100% 同源端侧 Whisper-base（WebGPU fp16 / WASM fp32 encoder + q8 decoder）
+ * 语音多模态 Hook（直接复用已有 LLM_API_KEY 走云端 /api/stt，国内直连秒出字）：
+ * - STT：MediaRecorder 录音 + 每 2 秒实时转写上屏 + 停止后精准补全整句
  * - TTS：Web Speech Synthesis 朗读 AI 回答
  */
 export function useSpeech(onTranscript: (text: string) => void) {
@@ -55,7 +48,6 @@ export function useSpeech(onTranscript: (text: string) => void) {
   const [canSpeak, setCanSpeak] = useState(false);
   const [listening, setListening] = useState(false);
   const [transcribing, setTranscribing] = useState(false);
-  const [modelProgress, setModelProgress] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [speakingId, setSpeakingId] = useState<string | null>(null);
 
@@ -63,7 +55,11 @@ export function useSpeech(onTranscript: (text: string) => void) {
   const recorderRef = useRef<MediaRecorder | null>(null);
   const chunksRef = useRef<Blob[]>([]);
   const mimeRef = useRef<string>("audio/webm");
-  const cloudSupportedRef = useRef<boolean | null>(null);
+  const liveTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const liveAbortRef = useRef<AbortController | null>(null);
+  const finalAbortRef = useRef<AbortController | null>(null);
+  const liveInFlightRef = useRef(false);
+  const lastLiveChunksRef = useRef(0);
   const sessionIdRef = useRef(0);
   const prefixRef = useRef("");
   const maxTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -82,10 +78,19 @@ export function useSpeech(onTranscript: (text: string) => void) {
   const showError = useCallback((msg: string) => {
     setError(msg);
     if (errTimerRef.current) clearTimeout(errTimerRef.current);
-    errTimerRef.current = setTimeout(() => setError(null), 8000);
+    errTimerRef.current = setTimeout(() => setError(null), 10_000);
   }, []);
 
   const cleanupMedia = useCallback(() => {
+    if (liveTimerRef.current) {
+      clearInterval(liveTimerRef.current);
+      liveTimerRef.current = null;
+    }
+    if (liveAbortRef.current) {
+      liveAbortRef.current.abort();
+      liveAbortRef.current = null;
+    }
+    liveInFlightRef.current = false;
     if (maxTimerRef.current) {
       clearTimeout(maxTimerRef.current);
       maxTimerRef.current = null;
@@ -117,17 +122,42 @@ export function useSpeech(onTranscript: (text: string) => void) {
         typeof MediaRecorder !== "undefined",
     );
     setCanSpeak(typeof window !== "undefined" && typeof window.speechSynthesis !== "undefined");
-    const offProgress = onWhisperProgress((p) => setModelProgress(p));
     return () => {
-      offProgress();
       sessionIdRef.current += 1;
       cleanupMedia();
+      finalAbortRef.current?.abort();
       if (errTimerRef.current) clearTimeout(errTimerRef.current);
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
       }
     };
   }, [cleanupMedia]);
+
+  const runLivePass = useCallback(async (sid: number) => {
+    if (liveInFlightRef.current || chunksRef.current.length === 0) return;
+    if (chunksRef.current.length <= lastLiveChunksRef.current) return;
+    const blob = new Blob(chunksRef.current, { type: mimeRef.current });
+    if (blob.size < 2000) return;
+
+    liveInFlightRef.current = true;
+    lastLiveChunksRef.current = chunksRef.current.length;
+    const ac = new AbortController();
+    liveAbortRef.current = ac;
+    try {
+      const pcm = await decodeAudioBlobTo16k(blob);
+      if (sid !== sessionIdRef.current || ac.signal.aborted) return;
+      if (pcm.length < 6400 || measurePeak(pcm) < 0.002) return;
+      const spoken = await transcribeViaServer(pcm, ac.signal);
+      if (sid !== sessionIdRef.current || ac.signal.aborted || !spoken) return;
+      const prefix = prefixRef.current;
+      cbRef.current(prefix ? `${prefix} ${spoken}` : spoken);
+    } catch {
+      // 中间实时帧偶发解码或网络失败不打断录音，最终停止时做完整识别并给出明确提示
+    } finally {
+      if (liveAbortRef.current === ac) liveAbortRef.current = null;
+      liveInFlightRef.current = false;
+    }
+  }, []);
 
   const processRecordedBlob = useCallback(
     async (sid: number, blob: Blob) => {
@@ -137,10 +167,12 @@ export function useSpeech(onTranscript: (text: string) => void) {
         return;
       }
 
+      const ac = new AbortController();
+      finalAbortRef.current = ac;
       setTranscribing(true);
       try {
         const pcm = await decodeAudioBlobTo16k(blob);
-        if (sid !== sessionIdRef.current) return;
+        if (sid !== sessionIdRef.current || ac.signal.aborted) return;
 
         if (pcm.length < 4800) {
           showError("录音时间过短，请点击麦克风后清晰说话");
@@ -151,20 +183,8 @@ export function useSpeech(onTranscript: (text: string) => void) {
           return;
         }
 
-        let spoken = "";
-        const cloud =
-          cloudSupportedRef.current === false
-            ? { supported: false, text: "" }
-            : await transcribeCloudPcm16k(pcm);
-        if (sid !== sessionIdRef.current) return;
-        cloudSupportedRef.current = cloud.supported;
-
-        if (cloud.supported) {
-          spoken = cloud.text;
-        } else {
-          spoken = await transcribePcm16k(pcm, "final");
-          if (sid !== sessionIdRef.current) return;
-        }
+        const spoken = await transcribeViaServer(pcm, ac.signal);
+        if (sid !== sessionIdRef.current || ac.signal.aborted) return;
 
         if (!spoken) {
           showError("未能识别出文字，请靠近麦克风清晰说出问题后重试");
@@ -173,8 +193,9 @@ export function useSpeech(onTranscript: (text: string) => void) {
           cbRef.current(prefix ? `${prefix} ${spoken}` : spoken);
         }
       } catch (err) {
-        if (sid === sessionIdRef.current) showError(describeMicError(err));
+        if (sid === sessionIdRef.current && !ac.signal.aborted) showError(describeMicError(err));
       } finally {
+        if (finalAbortRef.current === ac) finalAbortRef.current = null;
         if (sid === sessionIdRef.current) setTranscribing(false);
       }
     },
@@ -182,6 +203,14 @@ export function useSpeech(onTranscript: (text: string) => void) {
   );
 
   const stopRecording = useCallback(() => {
+    if (liveTimerRef.current) {
+      clearInterval(liveTimerRef.current);
+      liveTimerRef.current = null;
+    }
+    if (liveAbortRef.current) {
+      liveAbortRef.current.abort();
+      liveAbortRef.current = null;
+    }
     if (maxTimerRef.current) {
       clearTimeout(maxTimerRef.current);
       maxTimerRef.current = null;
@@ -205,6 +234,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
       clearError();
       if (transcribing) {
         sessionIdRef.current += 1;
+        finalAbortRef.current?.abort();
         setTranscribing(false);
         return;
       }
@@ -223,7 +253,6 @@ export function useSpeech(onTranscript: (text: string) => void) {
       prefixRef.current = currentInput.trim();
 
       try {
-        if (cloudSupportedRef.current !== true) preloadWhisper();
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             channelCount: 1,
@@ -239,6 +268,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
 
         streamRef.current = stream;
         chunksRef.current = [];
+        lastLiveChunksRef.current = 0;
         const mimeType = pickRecorderMime();
         mimeRef.current = mimeType || "audio/webm";
         const recorder = mimeType ? new MediaRecorder(stream, { mimeType }) : new MediaRecorder(stream);
@@ -265,6 +295,9 @@ export function useSpeech(onTranscript: (text: string) => void) {
 
         recorder.start(250);
         setListening(true);
+        liveTimerRef.current = setInterval(() => {
+          void runLivePass(sid);
+        }, LIVE_INTERVAL_MS);
         maxTimerRef.current = setTimeout(() => {
           if (sid === sessionIdRef.current) stopRecording();
         }, MAX_RECORD_MS);
@@ -274,7 +307,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
         showError(describeMicError(err));
       }
     },
-    [listening, transcribing, clearError, showError, stopRecording, cleanupMedia, processRecordedBlob],
+    [listening, transcribing, clearError, showError, stopRecording, cleanupMedia, processRecordedBlob, runLivePass],
   );
 
   const toggleSpeak = useCallback(
@@ -309,7 +342,7 @@ export function useSpeech(onTranscript: (text: string) => void) {
     canSpeak,
     listening,
     transcribing,
-    modelProgress,
+    modelProgress: null as number | null,
     error,
     clearError,
     speakingId,

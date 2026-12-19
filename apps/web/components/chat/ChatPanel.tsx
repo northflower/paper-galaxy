@@ -399,11 +399,7 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
         {(speech.transcribing || (speech.listening && speech.modelProgress !== null)) && (
           <div className="mb-2 flex items-center gap-2 rounded-lg border border-accent/25 bg-accent/10 px-2.5 py-1.5 text-[11px] text-accent">
             <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-            <span>
-              {speech.modelProgress !== null
-                ? `首次加载端侧 Whisper 语音模型 ${Math.round(speech.modelProgress)}%（加载完成后将实时出字，后续离线秒转）…`
-                : "正在补全最终识别结果…"}
-            </span>
+            <span>正在识别语音…</span>
           </div>
         )}
         {speech.error && (
@@ -445,14 +441,14 @@ export function ChatPanel({ paperId, saved, title, chunks, index, glossary }: Pr
                   ? "取消当前识别"
                   : speech.listening
                     ? "停止录音并识别"
-                    : "端侧语音提问"
+                    : "语音提问"
               }
               title={
                 speech.transcribing
                   ? "正在识别中（点击可取消）"
                   : speech.listening
-                    ? "点击停止录音并本地转写"
-                    : "端侧 Whisper 语音提问（离线可用）"
+                    ? "点击停止录音并完成识别"
+                    : "语音提问"
               }
               onClick={() => void speech.toggleListen(input)}
               className={clsx(

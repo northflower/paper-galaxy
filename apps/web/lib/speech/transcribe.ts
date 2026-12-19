@@ -3,99 +3,11 @@
 import { aiHeaders } from "@/stores/settings";
 
 /**
- * 端侧 + 云端混合语音识别客户端（遵循 HuggingFace whisper-web 开源音频管线）：
- * - 录音：使用浏览器原生 MediaRecorder，避免 ScriptProcessorNode 掉帧与 GC 中断
- * - 解码重采样：使用原生 C++ AudioContext({ sampleRate: 16000 }).decodeAudioData()，零混叠、零非线性失真
- * - 识别：优先走同源云端 /api/stt，未配置则无缝回退 100% 同源端侧 Whisper-base（fp16/fp32 encoder + q8 decoder）
+ * 云端语音转文字客户端（直接复用已有 LLM_API_KEY，零端侧模型下载）：
+ * - 使用浏览器原生 AudioContext(16kHz).decodeAudioData() 无损重采样为 16 kHz 单声道 PCM
+ * - 编码为紧凑 16-bit WAV（5 秒约 160 KB），经同源 /api/stt 转发至云端语音模型（如阿里云百炼 qwen3-asr-flash）
  */
 
-type Pending = {
-  resolve: (text: string) => void;
-  reject: (err: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-};
-
-let worker: Worker | null = null;
-let seq = 0;
-let ready = false;
-const pending = new Map<number, Pending>();
-const progressListeners = new Set<(p: number | null) => void>();
-
-function resetWorker(reason: string) {
-  if (worker) {
-    try {
-      worker.terminate();
-    } catch {
-      // ignore
-    }
-    worker = null;
-  }
-  ready = false;
-  progressListeners.forEach((fn) => fn(null));
-  const err = new Error(reason);
-  for (const [, p] of pending) {
-    clearTimeout(p.timer);
-    p.reject(err);
-  }
-  pending.clear();
-}
-
-function getWorker() {
-  if (worker) return worker;
-  worker = new Worker(new URL("./whisper.worker.ts", import.meta.url), { type: "module" });
-  worker.onmessage = (e) => {
-    const msg = e.data;
-    if (msg.type === "progress") {
-      progressListeners.forEach((fn) => fn(msg.progress));
-      return;
-    }
-    if (msg.type === "ready") {
-      ready = true;
-      progressListeners.forEach((fn) => fn(null));
-      return;
-    }
-    if (msg.type === "load-error") {
-      progressListeners.forEach((fn) => fn(null));
-      return;
-    }
-    const p = pending.get(msg.id);
-    if (!p) return;
-    clearTimeout(p.timer);
-    pending.delete(msg.id);
-    if (msg.type === "result") p.resolve(msg.text);
-    else if (msg.type === "cancelled") p.resolve("");
-    else p.reject(new Error(msg.message || "语音识别失败"));
-  };
-  worker.onerror = (ev) => {
-    resetWorker(ev.message || "语音识别引擎异常中断，请重试");
-  };
-  worker.onmessageerror = () => {
-    resetWorker("语音识别数据传输异常，请重试");
-  };
-  return worker;
-}
-
-export function isWhisperReady() {
-  return ready;
-}
-
-export function onWhisperProgress(fn: (p: number | null) => void) {
-  progressListeners.add(fn);
-  return () => {
-    progressListeners.delete(fn);
-  };
-}
-
-/** 录音开始时后台预热端侧 Whisper-base 模型 */
-export function preloadWhisper() {
-  if (ready) return;
-  getWorker().postMessage({ type: "preload" });
-}
-
-/**
- * 使用浏览器原生 C++ AudioContext(16kHz).decodeAudioData() 解码并重采样录音 Blob
- *（与 HuggingFace 官方 whisper-web 完全一致，无非线性失真、无混叠杂音）
- */
 export async function decodeAudioBlobTo16k(blob: Blob): Promise<Float32Array> {
   const arrayBuffer = await blob.arrayBuffer();
   const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
@@ -115,7 +27,6 @@ export async function decodeAudioBlobTo16k(blob: Blob): Promise<Float32Array> {
       audio = new Float32Array(decoded.getChannelData(0));
     }
 
-    // 仅在整体音量偏轻时做温和的线性峰值缩放（绝不做 tanh 非线性失真，避免底噪被听成音乐）
     let peak = 0;
     for (let i = 0; i < audio.length; i++) {
       const a = Math.abs(audio[i]);
@@ -133,7 +44,6 @@ export async function decodeAudioBlobTo16k(blob: Blob): Promise<Float32Array> {
   }
 }
 
-/** 将 16 kHz 单声道 Float32Array 编码为 16-bit PCM WAV（5 秒约 160 KB） */
 export function encodeWav16k(pcm: Float32Array, sampleRate = 16000): Blob {
   const numSamples = pcm.length;
   const buffer = new ArrayBuffer(44 + numSamples * 2);
@@ -164,51 +74,36 @@ export function encodeWav16k(pcm: Float32Array, sampleRate = 16000): Blob {
   return new Blob([buffer], { type: "audio/wav" });
 }
 
-/** 优先尝试同源云端 /api/stt（硅基流动 SenseVoiceSmall / 智谱 / OpenAI / Groq 等） */
-export async function transcribeCloudPcm16k(
-  pcm: Float32Array,
-): Promise<{ supported: boolean; text: string }> {
-  if (pcm.length < 3200) return { supported: false, text: "" };
+export async function transcribeViaServer(pcm: Float32Array, signal?: AbortSignal): Promise<string> {
   const wav = encodeWav16k(pcm, 16000);
   const form = new FormData();
   form.append("file", wav, "speech.wav");
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 25_000);
+  const onAbort = () => controller.abort();
+  signal?.addEventListener("abort", onAbort, { once: true });
 
   try {
     const res = await fetch("/api/stt", {
       method: "POST",
       headers: aiHeaders(),
       body: form,
+      signal: controller.signal,
     });
-    if (!res.ok) return { supported: false, text: "" };
-    const data = (await res.json()) as { supported?: boolean; text?: string };
-    if (!data.supported) return { supported: false, text: "" };
-    return { supported: true, text: (data.text ?? "").trim() };
-  } catch {
-    return { supported: false, text: "" };
+    const data = (await res.json().catch(() => ({}))) as { text?: string; error?: string };
+    if (!res.ok) {
+      throw new Error(data.error || `语音识别失败 (${res.status})`);
+    }
+    return (data.text ?? "").trim();
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      if (signal?.aborted) return "";
+      throw new Error("语音识别请求超时，请重试");
+    }
+    throw err instanceof Error ? err : new Error("语音识别失败，请重试");
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   }
-}
-
-/** 发送干净的 16 kHz PCM 音频到 Whisper-base Worker 执行转写（带超时保护） */
-export function transcribePcm16k(
-  pcm: Float32Array,
-  priority: "live" | "final" = "final",
-): Promise<string> {
-  const copy = new Float32Array(pcm);
-  const id = ++seq;
-  const timeoutMs = ready ? 60_000 : 180_000;
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      if (priority === "final") {
-        resetWorker("语音识别超时，已重置识别引擎，请重试");
-      } else {
-        reject(new Error("实时语音帧超时"));
-      }
-    }, timeoutMs);
-    pending.set(id, { resolve, reject, timer });
-    getWorker().postMessage(
-      { type: "transcribe", id, audio: copy, priority },
-      [copy.buffer],
-    );
-  });
 }
