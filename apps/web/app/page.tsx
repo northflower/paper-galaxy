@@ -1,11 +1,9 @@
 "use client";
 
 import { useLiveQuery } from "dexie-react-hooks";
-import { ChevronDown, LayoutGrid, Sparkles, Trash2 } from "lucide-react";
+import { ChevronDown, Trash2 } from "lucide-react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useState } from "react";
-import clsx from "clsx";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { SearchBox, SearchResults, useLibrarySearch } from "@/components/home/LibrarySearch";
 import { ModelStatus } from "@/components/home/ModelStatus";
@@ -18,16 +16,12 @@ import { db, deletePaper } from "@/lib/db";
 const StarChartBackground = dynamic(() => import("@/components/StarChartBackground").then((m) => m.StarChartBackground), {
   ssr: false,
 });
-const LibraryGalaxy = dynamic(() => import("@/components/home/LibraryGalaxy").then((m) => m.LibraryGalaxy), {
-  ssr: false,
-});
 
 const CAPABILITIES = ["双语对照翻译", "论文脉络", "溯源问答", "术语表"];
 
 export default function HomePage() {
   const papers = useLiveQuery(() => db.papers.orderBy("createdAt").reverse().toArray(), []);
   const search = useLibrarySearch();
-  const [libraryView, setLibraryView] = useState<"cards" | "galaxy">("cards");
 
   return (
     <div className="min-h-dvh">
@@ -79,38 +73,14 @@ export default function HomePage() {
         {papers && papers.length > 0 && (
           <section className="pt-10">
             <div className="mb-5 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex items-center justify-between gap-3 sm:justify-start">
-                <h2 className="eyebrow">
-                  论文库 <span className="ml-1 text-faint/70">{papers.length}</span>
-                </h2>
-                <div className="flex rounded-lg bg-white/[0.04] p-0.5 text-xs">
-                  <button
-                    onClick={() => setLibraryView("cards")}
-                    className={clsx(
-                      "flex items-center gap-1 rounded-md px-2.5 py-1 transition",
-                      libraryView === "cards" ? "bg-white/[0.1] text-fg shadow-sm" : "text-faint hover:text-muted",
-                    )}
-                  >
-                    <LayoutGrid className="h-3.5 w-3.5" /> 卡片
-                  </button>
-                  <button
-                    onClick={() => setLibraryView("galaxy")}
-                    className={clsx(
-                      "flex items-center gap-1 rounded-md px-2.5 py-1 transition",
-                      libraryView === "galaxy" ? "bg-white/[0.1] text-fg shadow-sm" : "text-faint hover:text-muted",
-                    )}
-                  >
-                    <Sparkles className="h-3.5 w-3.5 text-accent" /> 星图
-                  </button>
-                </div>
-              </div>
+              <h2 className="eyebrow">
+                论文库 <span className="ml-1 text-faint/70">{papers.length}</span>
+              </h2>
               <SearchBox search={search} />
             </div>
 
             {search.result || search.error ? (
               <SearchResults search={search} papers={papers} />
-            ) : libraryView === "galaxy" ? (
-              <LibraryGalaxy papers={papers} />
             ) : (
               <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
                 {papers.map((p) => (
