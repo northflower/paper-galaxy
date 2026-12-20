@@ -89,7 +89,7 @@ Language is only part of what makes papers hard to read. Generic translators bre
 ### 🔒 Local-first, ready to use
 - PDF parsing, embeddings, retrieval and storage all run in the browser
 - Configure models in the web UI — **any OpenAI-compatible API**; your key stays in your browser
-- Chats and research reports are saved, reading position is remembered, notes export to bilingual Markdown
+- Chats and research reports are saved, reading position is remembered, and bilingual study notes download directly as PDF
 - Works on desktop and mobile
 
 </td>
@@ -215,7 +215,7 @@ Drop a PDF onto the upload card, or click **“试读示例：BERT”** to open 
 <tr><td>Glossary</td><td>The glossary tab is searchable; click a term to have the AI explain it in context.</td></tr>
 <tr><td>Related work</td><td>In the related-work tab, choose prior work, follow-ups or similar papers, or type your own goal. Reports can be copied.</td></tr>
 <tr><td>Library search</td><td>Below the home hero, describe what you remember in natural language to find the passage.</td></tr>
-<tr><td>Export</td><td>The download icon exports bilingual Markdown: summary, outline, translation with original, and glossary.</td></tr>
+<tr><td>Export PDF</td><td>The download icon directly generates and downloads a bilingual PDF locally: summary, outline, translation with original, and glossary.</td></tr>
 </table>
 
 <br/>

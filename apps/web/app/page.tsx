@@ -37,7 +37,7 @@ export default function HomePage() {
 
       {/* 首屏：星图仪居中运转，标题居上，上传卡片在下 */}
       <section className="relative z-10 flex min-h-[100dvh] flex-col">
-        <nav className="mx-auto flex w-full max-w-6xl items-center justify-between px-5 py-5 sm:px-8">
+        <nav className="relative z-20 mx-auto flex w-full max-w-6xl items-center justify-between px-5 py-5 sm:px-8">
           <Brand />
           <div className="flex items-center gap-2">
             <MobileQrButton />

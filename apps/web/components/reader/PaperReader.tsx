@@ -7,6 +7,7 @@ import {
   Download,
   FileText,
   ListTree,
+  Loader2,
   MessagesSquare,
   Minus,
   Moon,
@@ -35,7 +36,7 @@ import { usePaperAnalysis } from "@/lib/hooks/usePaperAnalysis";
 import { useReparse } from "@/lib/hooks/useReparse";
 import { useTranslator } from "@/lib/hooks/useTranslator";
 import { buildIndex } from "@/lib/rag/search";
-import { exportMarkdown } from "@/lib/export";
+import { exportPdf } from "@/lib/export";
 import { useReader, type LayoutMode, type ViewMode } from "@/stores/reader";
 import { useSettings } from "@/stores/settings";
 import { buildTermMatcher, ChunkRow } from "./ChunkRow";
@@ -145,6 +146,7 @@ export function PaperReader({ id, focusRef }: { id: string; focusRef?: string })
   });
   // 夜间纸张：把 PDF 页面反色成深色，记在本机
   const [night, setNight] = useState(true);
+  const [exportingPdf, setExportingPdf] = useState(false);
   useEffect(() => {
     try {
       // 默认深色纸张，与整体界面一致
@@ -293,7 +295,7 @@ export function PaperReader({ id, focusRef }: { id: string; focusRef?: string })
 
   return (
     <div className="min-h-dvh">
-      <header className="glass sticky top-0 z-30 border-x-0 border-t-0">
+      <header className="glass sticky top-0 z-30 border-x-0 border-t-0 lg:z-40">
         <div className="flex h-14 items-center gap-1.5 px-3 sm:gap-2 sm:px-5">
           <Link href="/" aria-label="返回论文库" className="rounded-lg p-2 text-muted transition hover:bg-white/5 hover:text-fg">
             <ArrowLeft className="h-4 w-4" />
@@ -382,11 +384,21 @@ export function PaperReader({ id, focusRef }: { id: string; focusRef?: string })
             ))}
           </div>
           <button
-            aria-label="导出双语译文"
-            onClick={() => exportMarkdown(paper, chunks)}
-            className="hidden rounded-lg p-2 text-muted transition hover:bg-white/5 hover:text-fg sm:block"
+            aria-label="导出双语 PDF"
+            title="直接下载双语 PDF"
+            disabled={exportingPdf}
+            onClick={async () => {
+              if (exportingPdf) return;
+              setExportingPdf(true);
+              try {
+                await exportPdf(paper, chunks);
+              } finally {
+                setExportingPdf(false);
+              }
+            }}
+            className="hidden rounded-lg p-2 text-muted transition hover:bg-white/5 hover:text-fg disabled:opacity-50 sm:block"
           >
-            <Download className="h-4 w-4" />
+            {exportingPdf ? <Loader2 className="h-4 w-4 animate-spin text-accent" /> : <Download className="h-4 w-4" />}
           </button>
           {paper.file && layoutMode === "pdf" && (
             <button
@@ -511,7 +523,7 @@ export function PaperReader({ id, focusRef }: { id: string; focusRef?: string })
 
         <aside
           className={clsx(
-            "panel z-40 flex flex-col overflow-hidden",
+            "panel flex flex-col overflow-hidden max-lg:z-40 lg:z-20",
             "max-lg:fixed max-lg:inset-0 max-lg:rounded-none",
             "lg:sticky lg:top-[76px] lg:h-[calc(100dvh-96px)] lg:rounded-2xl",
             !panelOpen && "max-lg:hidden",
@@ -676,13 +688,21 @@ export function PaperReader({ id, focusRef }: { id: string; focusRef?: string })
                 </button>
               )}
               <button
-                onClick={() => {
-                  exportMarkdown(paper, chunks);
+                disabled={exportingPdf}
+                onClick={async () => {
+                  if (exportingPdf) return;
                   setMoreOpen(false);
+                  setExportingPdf(true);
+                  try {
+                    await exportPdf(paper, chunks);
+                  } finally {
+                    setExportingPdf(false);
+                  }
                 }}
-                className="flex items-center gap-2 rounded-xl border border-line bg-white/[0.02] px-3 py-2.5 text-fg/90 active:bg-white/[0.06]"
+                className="flex items-center gap-2 rounded-xl border border-line bg-white/[0.02] px-3 py-2.5 text-fg/90 active:bg-white/[0.06] disabled:opacity-50"
               >
-                <Download className="h-4 w-4 text-accent" /> 导出双语笔记
+                {exportingPdf ? <Loader2 className="h-4 w-4 animate-spin text-accent" /> : <Download className="h-4 w-4 text-accent" />}
+                {exportingPdf ? "正在生成 PDF…" : "导出双语 PDF"}
               </button>
               <button
                 onClick={() => {
