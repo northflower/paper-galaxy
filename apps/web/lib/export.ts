@@ -1,8 +1,8 @@
-import { TRAJECTORY_META, type Chunk, type Paper } from "./types";
+import { loadPdfjs } from "./pdf/parse";
+import { TRAJECTORY_META, type Chunk, type ChunkBox, type Paper } from "./types";
 
 const A4_WIDTH_PT = 595.28;
 const A4_HEIGHT_PT = 841.89;
-// 150 DPI A4 画布：清晰锐利且体积小（每页约 120-180 KB）
 const PAGE_W = 1240;
 const PAGE_H = 1754;
 const MARGIN_X = 96;
@@ -11,12 +11,19 @@ const MARGIN_BOTTOM = 96;
 const CONTENT_W = PAGE_W - MARGIN_X * 2;
 const FONT_SANS = '"PingFang SC", "Microsoft YaHei", "Noto Sans SC", "Hiragino Sans GB", system-ui, sans-serif';
 
+interface PdfPageImage {
+  jpeg: Uint8Array;
+  pixelW: number;
+  pixelH: number;
+  ptW: number;
+  ptH: number;
+}
+
 /**
  * 零依赖纯前端 PDF 1.4 封装器：
- * 将每页渲染好的高分 A4 JPEG 封装为标准多页 PDF 文件，无需下载十几 MB 的中文字体包，
- * 在 Windows / macOS / iOS / Android 所有浏览器中 100% 离线直接下载，绝无中文乱码。
+ * 按每页原始 PDF 点尺寸（ptW × ptH）封装高分渲染页，100% 离线直接下载，无中文乱码。
  */
-function buildPdfFromJpegs(pages: Uint8Array[]): Blob {
+function buildPdfFromImages(pages: PdfPageImage[]): Blob {
   const enc = new TextEncoder();
   const parts: Uint8Array[] = [];
   let byteLen = 0;
@@ -36,35 +43,32 @@ function buildPdfFromJpegs(pages: Uint8Array[]): Blob {
   const n = pages.length;
   const pageIds = Array.from({ length: n }, (_, i) => 3 + i * 3);
 
-  // 1: Catalog
   offsets[1] = byteLen;
   pushStr("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
 
-  // 2: Pages
   offsets[2] = byteLen;
   pushStr(`2 0 obj\n<< /Type /Pages /Kids [${pageIds.map((id) => `${id} 0 R`).join(" ")}] /Count ${n} >>\nendobj\n`);
 
-  // 每页占 3 个对象：Page, Content Stream, Image XObject
   for (let i = 0; i < n; i++) {
     const pageId = 3 + i * 3;
     const contentId = pageId + 1;
     const imgId = pageId + 2;
-    const jpeg = pages[i];
+    const p = pages[i];
 
     offsets[pageId] = byteLen;
     pushStr(
-      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${A4_WIDTH_PT} ${A4_HEIGHT_PT}] /Resources << /XObject << /Im0 ${imgId} 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`,
+      `${pageId} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${p.ptW.toFixed(2)} ${p.ptH.toFixed(2)}] /Resources << /XObject << /Im0 ${imgId} 0 R >> >> /Contents ${contentId} 0 R >>\nendobj\n`,
     );
 
-    const streamCmd = `q\n${A4_WIDTH_PT} 0 0 ${A4_HEIGHT_PT} 0 0 cm\n/Im0 Do\nQ\n`;
+    const streamCmd = `q\n${p.ptW.toFixed(2)} 0 0 ${p.ptH.toFixed(2)} 0 0 cm\n/Im0 Do\nQ\n`;
     offsets[contentId] = byteLen;
     pushStr(`${contentId} 0 obj\n<< /Length ${streamCmd.length} >>\nstream\n${streamCmd}endstream\nendobj\n`);
 
     offsets[imgId] = byteLen;
     pushStr(
-      `${imgId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${PAGE_W} /Height ${PAGE_H} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${jpeg.length} >>\nstream\n`,
+      `${imgId} 0 obj\n<< /Type /XObject /Subtype /Image /Width ${p.pixelW} /Height ${p.pixelH} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length ${p.jpeg.length} >>\nstream\n`,
     );
-    pushBytes(jpeg);
+    pushBytes(p.jpeg);
     pushStr("\nendstream\nendobj\n");
   }
 
@@ -92,7 +96,6 @@ function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number)
       if (ctx.measureText(next).width <= maxWidth) {
         cur = next;
       } else {
-        // 英文单词尽量在空格处断行
         const lastSpace = cur.lastIndexOf(" ");
         if (lastSpace > cur.length * 0.55 && /[A-Za-z0-9]/.test(ch)) {
           lines.push(cur.slice(0, lastSpace).trimEnd());
@@ -109,16 +112,155 @@ function wrapText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number)
 }
 
 async function canvasToJpegBytes(canvas: HTMLCanvasElement): Promise<Uint8Array> {
-  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.88));
+  const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.9));
   if (!blob) throw new Error("PDF 页面渲染失败");
   return new Uint8Array(await blob.arrayBuffer());
 }
 
+/** 与 PdfView.tsx 完全一致：按矩形面积比例切分跨栏/跨页译文 */
+function sliceForBox(text: string, boxes: ChunkBox[], boxIndex: number): string {
+  if (boxes.length === 1) return text;
+  const areas = boxes.map((b) => b.w * b.h);
+  const total = areas.reduce((a, b) => a + b, 0);
+  if (total <= 0) return text;
+  let start = 0;
+  for (let i = 0; i < boxIndex; i++) start += areas[i] / total;
+  const end = start + areas[boxIndex] / total;
+  return text.slice(Math.round(start * text.length), Math.round(end * text.length));
+}
+
+interface ExportMark {
+  text: string;
+  box: ChunkBox;
+}
+
+function buildMarksByPage(chunks: Chunk[]): Map<number, ExportMark[]> {
+  // 与 PdfView.tsx 完全一致：相同位置区域的片段合并为一组，拼接译文后按各框面积切分
+  const groups = new Map<string, Chunk[]>();
+  for (const c of chunks) {
+    if (c.kind === "reference" || !c.boxes?.length) continue;
+    const key = JSON.stringify(c.boxes);
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key)!.push(c);
+  }
+  const marks = new Map<number, ExportMark[]>();
+  for (const group of groups.values()) {
+    const full = group
+      .map((c) => c.translation?.trim() ?? "")
+      .filter(Boolean)
+      .join("");
+    if (!full) continue;
+    const boxes = group[0].boxes!;
+    boxes.forEach((box, boxIndex) => {
+      const text = sliceForBox(full, boxes, boxIndex).trim();
+      if (!text) return;
+      if (!marks.has(box.page)) marks.set(box.page, []);
+      marks.get(box.page)!.push({ text, box });
+    });
+  }
+  return marks;
+}
+
 /**
- * 直接导出双语 PDF（自动分页 A4，包含标题、一句话概括、论文脉络、双语正文与术语表）：
- * 点击按钮后立即生成并下载 `<论文标题>.双语.pdf`，无需打印弹窗，支持中英混排。
+ * 与 PdfView.tsx 译文页完全一致的原位覆写算法：
+ * 1. 先以 2x 高清渲染原始 PDF 页面（完整保留双栏排版、图表、公式、表格、作者栏）；
+ * 2. 对每个已翻译段落，在原 [x, y, w, h] 矩形上覆白，并用二分字号算法排入中文译文（4pt–10.5pt，行高 1.42）。
  */
-export async function exportPdf(paper: Paper, chunks: Chunk[]): Promise<void> {
+async function exportLayoutPreservedPdf(paper: Paper, chunks: Chunk[]): Promise<Blob> {
+  const pdfjs = await loadPdfjs();
+  const doc = await pdfjs.getDocument({ data: new Uint8Array(await paper.file!.arrayBuffer()) }).promise;
+  const marksByPage = buildMarksByPage(chunks);
+  const RENDER_SCALE = 2;
+  const LINE_HEIGHT = 1.42;
+  const pageImages: PdfPageImage[] = [];
+
+  try {
+    for (let p = 1; p <= doc.numPages; p++) {
+      const page = await doc.getPage(p);
+      const vp1 = page.getViewport({ scale: 1 });
+      const vp = page.getViewport({ scale: RENDER_SCALE });
+
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(vp.width);
+      canvas.height = Math.round(vp.height);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("浏览器不支持 Canvas 渲染");
+
+      // 白底渲染原始 PDF 页面
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({ canvasContext: ctx, viewport: vp }).promise;
+
+      // 在原段落位置覆盖中文译文（与网页「译文」页排版 1:1 一致）
+      const marks = marksByPage.get(p) ?? [];
+      for (const { text, box } of marks) {
+        const bx = box.x * RENDER_SCALE;
+        const by = box.y * RENDER_SCALE;
+        const bw = box.w * RENDER_SCALE;
+        const bh = box.h * RENDER_SCALE;
+
+        // 略微扩边 1.5px 盖住原文边缘像素
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(bx - 1.5, by - 1.5, bw + 3, bh + 3);
+
+        // 二分查找能完整放入原段落框的最大字号（与 PdfView TranslatedBox 一致：4pt ~ 10.5pt）
+        let lo = 4;
+        let hi = 10.5;
+        let bestLines: string[] = [];
+        for (let k = 0; k < 9; k++) {
+          const mid = (lo + hi) / 2;
+          const fontPx = mid * RENDER_SCALE;
+          ctx.font = `400 ${fontPx}px ${FONT_SANS}`;
+          const lines = wrapText(ctx, text, Math.max(10, bw - 2));
+          if (lines.length * fontPx * LINE_HEIGHT <= bh + 2) {
+            lo = mid;
+            bestLines = lines;
+          } else {
+            hi = mid;
+          }
+        }
+
+        const finalFontPx = lo * RENDER_SCALE;
+        const lineH = finalFontPx * LINE_HEIGHT;
+        ctx.font = `400 ${finalFontPx}px ${FONT_SANS}`;
+        if (!bestLines.length) bestLines = wrapText(ctx, text, Math.max(10, bw - 2));
+
+        ctx.save();
+        ctx.beginPath();
+        ctx.rect(bx, by, bw, bh);
+        ctx.clip();
+        ctx.fillStyle = "#1d1d1f";
+        ctx.textBaseline = "top";
+        let ty = by;
+        for (const line of bestLines) {
+          ctx.fillText(line, bx, ty);
+          ty += lineH;
+        }
+        ctx.restore();
+      }
+
+      const jpeg = await canvasToJpegBytes(canvas);
+      pageImages.push({
+        jpeg,
+        pixelW: canvas.width,
+        pixelH: canvas.height,
+        ptW: vp1.width,
+        ptH: vp1.height,
+      });
+
+      // 立即释放画布内存，长论文不占内存
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    await doc.destroy().catch(() => {});
+  }
+
+  return buildPdfFromImages(pageImages);
+}
+
+/** 无原 PDF 文件时的兜底：导出清爽 A4 排版 PDF */
+async function exportFallbackReflowPdf(paper: Paper, chunks: Chunk[]): Promise<Blob> {
   const canvases: HTMLCanvasElement[] = [];
   let canvas!: HTMLCanvasElement;
   let ctx!: CanvasRenderingContext2D;
@@ -142,168 +284,66 @@ export async function exportPdf(paper: Paper, chunks: Chunk[]): Promise<void> {
     if (y + height > PAGE_H - MARGIN_BOTTOM) newPage();
   };
 
-  const drawLines = (
-    lines: string[],
-    opts: { font: string; color: string; lineHeight: number; x?: number },
-  ) => {
-    const x = opts.x ?? MARGIN_X;
-    ctx.font = opts.font;
-    ctx.fillStyle = opts.color;
+  const drawLines = (lines: string[], font: string, color: string, lineHeight: number) => {
     for (const line of lines) {
-      ensureSpace(opts.lineHeight);
-      ctx.font = opts.font;
-      ctx.fillStyle = opts.color;
-      ctx.fillText(line, x, y);
-      y += opts.lineHeight;
+      ensureSpace(lineHeight);
+      ctx.font = font;
+      ctx.fillStyle = color;
+      ctx.fillText(line, MARGIN_X, y);
+      y += lineHeight;
     }
-  };
-
-  const drawSectionTitle = (title: string) => {
-    ensureSpace(72);
-    y += 14;
-    ctx.fillStyle = "#4f46e5";
-    ctx.fillRect(MARGIN_X, y + 6, 6, 30);
-    ctx.font = `700 30px ${FONT_SANS}`;
-    ctx.fillStyle = "#0f172a";
-    ctx.fillText(title, MARGIN_X + 18, y);
-    y += 46;
-    ctx.fillStyle = "#e2e8f0";
-    ctx.fillRect(MARGIN_X, y, CONTENT_W, 1.5);
-    y += 18;
   };
 
   newPage();
+  ctx.font = `700 36px ${FONT_SANS}`;
+  drawLines(wrapText(ctx, paper.title, CONTENT_W), `700 36px ${FONT_SANS}`, "#0f172a", 48);
+  y += 18;
 
-  // 顶部品牌标识
-  ctx.font = `600 18px ${FONT_SANS}`;
-  ctx.fillStyle = "#6366f1";
-  ctx.fillText("PAPER GALAXY · 论文星图双语精读版", MARGIN_X, y);
-  y += 34;
-
-  // 论文标题
-  ctx.font = `700 38px ${FONT_SANS}`;
-  const titleLines = wrapText(ctx, paper.title, CONTENT_W);
-  drawLines(titleLines, { font: `700 38px ${FONT_SANS}`, color: "#0f172a", lineHeight: 50 });
-  y += 14;
-
-  // 一句话概括卡片
-  if (paper.oneLiner) {
-    ctx.font = `500 22px ${FONT_SANS}`;
-    const summaryLines = wrapText(ctx, paper.oneLiner, CONTENT_W - 44);
-    const boxH = summaryLines.length * 34 + 28;
-    ensureSpace(boxH + 16);
-    ctx.fillStyle = "#f1f5f9";
-    ctx.fillRect(MARGIN_X, y, CONTENT_W, boxH);
-    ctx.fillStyle = "#6366f1";
-    ctx.fillRect(MARGIN_X, y, 6, boxH);
-    y += 14;
-    drawLines(summaryLines, {
-      font: `500 22px ${FONT_SANS}`,
-      color: "#334155",
-      lineHeight: 34,
-      x: MARGIN_X + 24,
-    });
-    y += 22;
-  }
-
-  // 论文脉络
-  if (paper.trajectory?.length) {
-    drawSectionTitle("论文脉络");
-    for (const n of paper.trajectory) {
-      const label = `${TRAJECTORY_META[n.type].label} · ${n.title}`;
-      ctx.font = `600 22px ${FONT_SANS}`;
-      const headLines = wrapText(ctx, `• ${label}`, CONTENT_W);
-      ctx.font = `400 20px ${FONT_SANS}`;
-      const descLines = wrapText(ctx, n.summary, CONTENT_W - 24);
-      ensureSpace(headLines.length * 32 + descLines.length * 30 + 14);
-      drawLines(headLines, { font: `600 22px ${FONT_SANS}`, color: "#1e293b", lineHeight: 32 });
-      drawLines(descLines, { font: `400 20px ${FONT_SANS}`, color: "#475569", lineHeight: 30, x: MARGIN_X + 24 });
-      y += 10;
-    }
-  }
-
-  // 双语正文
-  drawSectionTitle("双语正文");
   for (const c of chunks) {
     if (c.kind === "reference") continue;
     if (c.kind === "heading") {
       ctx.font = `700 26px ${FONT_SANS}`;
-      const hLines = wrapText(ctx, c.text, CONTENT_W);
-      ensureSpace(hLines.length * 38 + 24);
-      y += 12;
-      drawLines(hLines, { font: `700 26px ${FONT_SANS}`, color: "#0f172a", lineHeight: 38 });
+      y += 10;
+      drawLines(wrapText(ctx, c.text, CONTENT_W), `700 26px ${FONT_SANS}`, "#0f172a", 38);
       y += 6;
     } else if (c.kind === "paragraph") {
-      if (c.translation) {
-        ctx.font = `400 22px ${FONT_SANS}`;
-        const zhLines = wrapText(ctx, c.translation, CONTENT_W);
-        drawLines(zhLines, { font: `400 22px ${FONT_SANS}`, color: "#0f172a", lineHeight: 35 });
-        y += 4;
-        ctx.font = `400 18px ${FONT_SANS}`;
-        const enLines = wrapText(ctx, c.text, CONTENT_W - 24);
-        for (const line of enLines) {
-          ensureSpace(28);
-          ctx.fillStyle = "#cbd5e1";
-          ctx.fillRect(MARGIN_X + 4, y + 3, 3, 22);
-          ctx.font = `400 18px ${FONT_SANS}`;
-          ctx.fillStyle = "#64748b";
-          ctx.fillText(line, MARGIN_X + 20, y);
-          y += 28;
-        }
-        y += 16;
-      } else {
-        ctx.font = `400 20px ${FONT_SANS}`;
-        const enLines = wrapText(ctx, c.text, CONTENT_W);
-        drawLines(enLines, { font: `400 20px ${FONT_SANS}`, color: "#334155", lineHeight: 31 });
-        y += 14;
-      }
+      const content = c.translation || c.text;
+      ctx.font = `400 22px ${FONT_SANS}`;
+      drawLines(wrapText(ctx, content, CONTENT_W), `400 22px ${FONT_SANS}`, "#1d1d1f", 34);
+      y += 12;
     }
   }
 
-  // 术语表
-  if (paper.glossary?.length) {
-    drawSectionTitle("专业术语表");
-    for (const t of paper.glossary) {
-      const header = `${t.term}  —  ${t.translation}`;
-      ctx.font = `600 21px ${FONT_SANS}`;
-      const hLines = wrapText(ctx, header, CONTENT_W);
-      ctx.font = `400 19px ${FONT_SANS}`;
-      const eLines = wrapText(ctx, t.explanation, CONTENT_W - 18);
-      ensureSpace(hLines.length * 30 + eLines.length * 28 + 14);
-      drawLines(hLines, { font: `600 21px ${FONT_SANS}`, color: "#1e293b", lineHeight: 30 });
-      drawLines(eLines, { font: `400 19px ${FONT_SANS}`, color: "#475569", lineHeight: 28, x: MARGIN_X + 18 });
-      y += 10;
-    }
+  const pageImages: PdfPageImage[] = [];
+  for (const cv of canvases) {
+    pageImages.push({
+      jpeg: await canvasToJpegBytes(cv),
+      pixelW: PAGE_W,
+      pixelH: PAGE_H,
+      ptW: A4_WIDTH_PT,
+      ptH: A4_HEIGHT_PT,
+    });
   }
+  return buildPdfFromImages(pageImages);
+}
 
-  // 绘制统一页脚与页码
-  const totalPages = canvases.length;
-  for (let i = 0; i < totalPages; i++) {
-    const pCtx = canvases[i].getContext("2d")!;
-    const footerY = PAGE_H - 56;
-    pCtx.fillStyle = "#e2e8f0";
-    pCtx.fillRect(MARGIN_X, footerY - 12, CONTENT_W, 1);
-    pCtx.font = `400 16px ${FONT_SANS}`;
-    pCtx.fillStyle = "#94a3b8";
-    pCtx.textBaseline = "top";
-    pCtx.fillText("由论文星图 PaperGalaxy 生成 · AI 译文仅供参考，请以原文为准", MARGIN_X, footerY);
-    const pageLabel = `第 ${i + 1} / ${totalPages} 页`;
-    const w = pCtx.measureText(pageLabel).width;
-    pCtx.fillText(pageLabel, PAGE_W - MARGIN_X - w, footerY);
-  }
+/**
+ * 直接下载与网页「译文」页 1:1 同排版的译文 PDF：
+ * 保留原版 PDF 的双栏布局、图表、公式与表格，将已翻译段落原位替换为中文译文。
+ */
+export async function exportPdf(paper: Paper, chunks: Chunk[]): Promise<void> {
+  const pdfBlob = paper.file
+    ? await exportLayoutPreservedPdf(paper, chunks)
+    : await exportFallbackReflowPdf(paper, chunks);
 
-  const jpegs = await Promise.all(canvases.map(canvasToJpegBytes));
-  const pdfBlob = buildPdfFromJpegs(jpegs);
   const a = document.createElement("a");
   a.href = URL.createObjectURL(pdfBlob);
-  a.download = `${paper.title.replace(/[\/:*?"<>|]/g, " ").trim().slice(0, 80) || "paper"}.双语.pdf`;
+  a.download = `${paper.title.replace(/[\/:*?"<>|]/g, " ").trim().slice(0, 80) || "paper"}.译文版.pdf`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1500);
 }
 
-/**
- * 导出双语 Markdown（保留供兼容调用）。
- */
+/** 导出双语 Markdown（保留供兼容调用） */
 export function exportMarkdown(paper: Paper, chunks: Chunk[]) {
   const out: string[] = [`# ${paper.title}`, ""];
   if (paper.oneLiner) out.push(`> ${paper.oneLiner}`, "");

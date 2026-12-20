@@ -384,8 +384,8 @@ export function PaperReader({ id, focusRef }: { id: string; focusRef?: string })
             ))}
           </div>
           <button
-            aria-label="导出双语 PDF"
-            title="直接下载双语 PDF"
+            aria-label="下载译文版 PDF"
+            title="直接下载保留原版排版的译文 PDF"
             disabled={exportingPdf}
             onClick={async () => {
               if (exportingPdf) return;
@@ -702,7 +702,7 @@ export function PaperReader({ id, focusRef }: { id: string; focusRef?: string })
                 className="flex items-center gap-2 rounded-xl border border-line bg-white/[0.02] px-3 py-2.5 text-fg/90 active:bg-white/[0.06] disabled:opacity-50"
               >
                 {exportingPdf ? <Loader2 className="h-4 w-4 animate-spin text-accent" /> : <Download className="h-4 w-4 text-accent" />}
-                {exportingPdf ? "正在生成 PDF…" : "导出双语 PDF"}
+                {exportingPdf ? "正在生成 PDF…" : "下载译文 PDF"}
               </button>
               <button
                 onClick={() => {
